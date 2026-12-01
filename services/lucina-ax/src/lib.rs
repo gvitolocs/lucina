@@ -16,5 +16,5 @@ pub mod state;
 pub mod tree;
 
 pub use accesskit;
-pub use proto::{Request, Server};
+pub use proto::{BatchStep, Request, Server};
 pub use tree::{Builder, Placed, Planned, Refused, Snapshot, Source, Widget};

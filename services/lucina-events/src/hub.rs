@@ -250,9 +250,15 @@ impl Hub {
         }
         let vis: Vec<u8> = fields.iter().map(|f| f.vis).collect();
         let keep = rules::exposed_fields(&vis, rules::content_free(kind.as_bytes()));
+        // A `param.changed` says only that a public parameter moved: its name, its publisher, its value. Any other field,
+        // however the sender marked it, is held back here on top of the visibility rule above.
+        let param_only = kind == "param.changed";
         let mut map = Map::new();
         for &i in keep.iter().take(wire::MAX_FIELDS) {
             let f = &fields[i];
+            if param_only && !wire::param_field_allowed(&f.n) {
+                continue;
+            }
             map.insert(f.n.clone(), cut_value(f.v.clone()));
         }
         let ev = Event {

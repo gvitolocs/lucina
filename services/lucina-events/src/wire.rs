@@ -18,6 +18,30 @@ pub const TREE_WANTED: &str = "/run/lucina/events-tree";
 pub const TREE_WANTED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 /// A longer line is refused, and the connection closed.
 pub const MAX_LINE: usize = 16 * 1024;
+/// The event kinds the nav tools added on top of the base set. Every one already satisfies [`rules::valid_kind`]; they are listed
+/// so a reader and the tools agree on the names, and so `param.changed` can be checked for the fields it may carry.
+pub const TRACK_KINDS: &[&str] = &[
+    "param.changed",
+    "surface.mapped",
+    "surface.unmapped",
+    "surface.moved",
+    "focus.changed",
+    "page.loaded",
+    "page.navigated",
+    "intent.done",
+];
+
+/// Whether `kind` is one of the kinds the nav tools introduced.
+pub fn is_track_kind(kind: &str) -> bool {
+    TRACK_KINDS.contains(&kind)
+}
+
+/// The field names a `param.changed` may carry: `name`, `publisher`, and an optional public `value`. Anything else leaves the hub,
+/// and so does any value the sender marked private or secret (the visibility rule already holds those back); a parameter's real
+/// value is public by contract here, never a private field wearing a public name.
+pub fn param_field_allowed(name: &str) -> bool {
+    matches!(name, "name" | "publisher" | "value")
+}
 /// At most this many fields an event keeps.
 pub const MAX_FIELDS: usize = 16;
 /// Bytes of a string field value; longer ones are cut at a char boundary and get "…".

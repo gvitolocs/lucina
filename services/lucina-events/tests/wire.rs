@@ -1,7 +1,7 @@
 use lucina_events::wire::{
-    self, union, Ask, Batch, Event, Failure, Field, Filter, In, Settled, Snapshot, Source, Waited,
+    self, Ask, Batch, Event, Failure, Field, Filter, In, Settled, Snapshot, Source, Waited, union,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 #[test]
 fn rect_union_is_xywh() {
@@ -162,10 +162,7 @@ fn answers_round_trip() {
         lost: 1,
     };
     let s = serde_json::to_string(&waited_timeout).unwrap();
-    assert_eq!(
-        serde_json::from_str::<Waited>(&s).unwrap(),
-        waited_timeout
-    );
+    assert_eq!(serde_json::from_str::<Waited>(&s).unwrap(), waited_timeout);
 
     let settled = Settled {
         ok: true,
@@ -262,4 +259,58 @@ fn kernel_encode_round_trip() {
     let ke = wire::parse_kernel(&line).unwrap();
     assert_eq!(ke.subject, None);
     assert!(ke.fields.is_empty());
+}
+
+/// The kinds the nav tools added: each one round-trips as a program's `emit` line and as a stored `Event`.
+#[test]
+fn track_kinds_round_trip() {
+    for kind in wire::TRACK_KINDS {
+        assert!(
+            lucina_events::rules::valid_kind(kind.as_bytes()),
+            "{kind} not a valid kind"
+        );
+        assert!(
+            wire::is_track_kind(kind),
+            "{kind} not listed as a track kind"
+        );
+
+        let emit = In::Emit {
+            src_seq: 1,
+            kind: (*kind).to_string(),
+            subject: Some("s".to_string()),
+            fields: vec![Field {
+                n: "name".to_string(),
+                v: json!("x"),
+                vis: 0,
+            }],
+        };
+        let s = serde_json::to_string(&emit).unwrap();
+        assert_eq!(serde_json::from_str::<In>(&s).unwrap(), emit);
+
+        let mut fields = Map::new();
+        fields.insert("name".to_string(), json!("x"));
+        let e = Event {
+            seq: 4,
+            src: Source::Toolkit,
+            src_seq: 2,
+            t_ms: 30,
+            kind: (*kind).to_string(),
+            app: Some("app".to_string()),
+            subject: Some("s".to_string()),
+            fields,
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), e);
+    }
+}
+
+#[test]
+fn param_changed_field_allowlist() {
+    for name in ["name", "publisher", "value"] {
+        assert!(wire::param_field_allowed(name), "{name} must be allowed");
+    }
+    for name in ["secret", "text", "value2", "", "Value"] {
+        assert!(!wire::param_field_allowed(name), "{name} must be refused");
+    }
+    assert!(!wire::is_track_kind("media.ended"));
 }

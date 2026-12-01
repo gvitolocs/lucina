@@ -13,7 +13,8 @@
 # so it is private and stays out of the public copy; the script is not.
 #
 # One line per folder on stdout and in ~/.local/state/lucina-cache-sweep.log: the dir, its size before, what happened, its size
-# after. Run by the lucina-cache-sweep user timer; safe to run by hand, and --dry-run shows what a sweep would do.
+# after. Run by the lucina-cache-sweep user timer; safe to run by hand, and a bare run is a dry run: nothing is removed unless
+# --apply is given.
 #
 # A SECOND, separate pass takes the cargo targets the table does not name, by IDLENESS instead of by size: the builds under
 # ~/scratch, the `target/` of a worktree under ~/Projects/.worktrees, and each target folder of the two check caches under
@@ -72,10 +73,15 @@ for arg in "$@"; do
     case $arg in
         --dry-run) dry=(--dry-run) ;;
         --apply) apply=1 ;;
-        -h|--help) echo "usage: sweep-caches.sh [--dry-run] [--apply]"; exit 0 ;;
+        -h|--help) echo "usage: sweep-caches.sh [--dry-run] [--apply]   (without --apply nothing is removed)"; exit 0 ;;
         *) echo "sweep-caches: unknown argument: $arg (only --dry-run and --apply)" >&2; exit 2 ;;
     esac
 done
+# The size pass applies only on --apply: a bare run reports what it would remove, and both flags together stay dry. The other two
+# passes read `apply` alone and are untouched by this.
+if [ "$apply" = 0 ] && [ ${#dry[@]} -eq 0 ]; then
+    dry=(--dry-run)
+fi
 
 size_kib() { du -sk -- "$1" 2>/dev/null | cut -f1; }
 gib() { awk -v k="${1:-0}" 'BEGIN { printf "%.1f", k / 1048576 }'; }

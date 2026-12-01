@@ -1,12 +1,12 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use lucina_events::hub::{Config, Hub, Refusal, SourceKey};
 use lucina_events::rules;
 use lucina_events::wire::{Field, Filter, Source};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn test_hub(cap: u64, burst: u32) -> (Arc<Hub>, Arc<AtomicU64>) {
     let t = Arc::new(AtomicU64::new(1000));
@@ -172,6 +172,40 @@ fn private_and_secret_fields_never_leave() {
 }
 
 #[test]
+fn param_changed_keeps_only_public_allowlisted_fields() {
+    let (h, _t) = test_hub(16, 100);
+    h.accept(
+        Source::Toolkit,
+        Some("player"),
+        rules::INTROSPECT_ALL,
+        key(),
+        0,
+        "param.changed",
+        None,
+        vec![
+            f("name", json!("volume"), rules::VIS_PUBLIC),
+            f("publisher", json!("player"), rules::VIS_PUBLIC),
+            f("value", json!(42), rules::VIS_PUBLIC),
+            // A public field outside the allowlist is still held back for a parameter.
+            f("text", json!("loud"), rules::VIS_PUBLIC),
+            // A private value under an allowed name never leaves either.
+            f("value2", json!("hidden"), rules::VIS_PRIVATE),
+        ],
+    )
+    .unwrap();
+    let b = h.read(0, &Filter::default(), None);
+    let e = &b.events[0];
+    assert_eq!(e.kind, "param.changed");
+    let keys: Vec<&str> = e.fields.keys().map(String::as_str).collect();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_eq!(e.fields["name"], json!("volume"));
+    assert_eq!(e.fields["publisher"], json!("player"));
+    assert_eq!(e.fields["value"], json!(42));
+    assert!(e.fields.get("text").is_none());
+    assert!(e.fields.get("value2").is_none());
+}
+
+#[test]
 fn owner_input_has_no_fields() {
     let (h, _t) = test_hub(16, 100);
     h.accept(
@@ -261,7 +295,12 @@ fn wait_times_out() {
 #[test]
 fn settle_true_after_present_and_settle_time() {
     let (h, t) = test_hub(16, 100);
-    h.present(Some("player"), 1, &[[0, 0, 100, 50], [10, 10, 200, 80]], 1000);
+    h.present(
+        Some("player"),
+        1,
+        &[[0, 0, 100, 50], [10, 10, 200, 80]],
+        1000,
+    );
     // not yet: no settle time has passed
     advance_after(t.clone(), 50, 500);
     let s = h.settle(0, 1000, 100);
@@ -392,7 +431,10 @@ fn state_power_and_net() {
     shell(&h, 5, "net.up", Some("wlan0"), None);
     let s = h.state();
     let kinds: Vec<&str> = s.events.iter().map(|e| e.kind.as_str()).collect();
-    assert_eq!(kinds, vec!["power.battery", "power.charger", "net.down", "net.up"]);
+    assert_eq!(
+        kinds,
+        vec!["power.battery", "power.charger", "net.down", "net.up"]
+    );
     // sorted by seq, one slot per subject for net
     assert_eq!(s.events[2].subject.as_deref(), Some("eth0"));
     assert_eq!(s.events[3].subject.as_deref(), Some("wlan0"));

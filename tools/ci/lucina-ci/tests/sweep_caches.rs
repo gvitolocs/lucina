@@ -54,15 +54,26 @@ fn fake_conf(home: &Path) -> PathBuf {
     p
 }
 
-/// `scripts/sweep-caches.sh` with `HOME` at `home` and the table of `fake_conf`. An empty fake process table, so only a real lock
-/// says a build is running.
-fn run_script(home: &Path, dry: bool) -> (i32, String) {
+/// A fixture HOME that is gone when the test ends, panicking assert included: a fake target left under the scratch dir is a real
+/// folder that the next sweep of this host could find.
+struct HomeGuard<'a>(&'a Path);
+
+impl Drop for HomeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0);
+    }
+}
+
+/// `scripts/sweep-caches.sh` with `HOME` at `home` and the table of `fake_conf`, called with `flags` as given: nothing for the bare
+/// run, `--apply` for one that removes, `--dry-run` for one that says so. An empty fake process table, so only a real lock says a
+/// build is running.
+fn run_script(home: &Path, flags: &[&str]) -> (i32, String) {
     let conf = fake_conf(home);
-    run_conf(home, dry, &conf)
+    run_conf(home, flags, &conf)
 }
 
 /// The same, with the folder table at `conf`: a path of a test's choosing, so a run without one is a run like any other.
-fn run_conf(home: &Path, dry: bool, conf: &Path) -> (i32, String) {
+fn run_conf(home: &Path, flags: &[&str], conf: &Path) -> (i32, String) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/sweep-caches.sh");
     let mut cmd = Command::new(&script);
     cmd.env("HOME", home)
@@ -70,17 +81,15 @@ fn run_conf(home: &Path, dry: bool, conf: &Path) -> (i32, String) {
         .env("LUCINA_CI_SWEEP", env!("CARGO_BIN_EXE_lucina-ci"))
         .env("LUCINA_SWEEP_LIMIT_KIB", "20")
         .env("LUCINA_SWEEP_TO_KIB", "16")
-        .env_remove("LUCINA_CACHE_SWEEP_LOG");
-    if dry {
-        cmd.arg("--dry-run");
-    }
+        .env_remove("LUCINA_CACHE_SWEEP_LOG")
+        .args(flags);
     let o = cmd.output().unwrap();
     let mut msg = String::from_utf8_lossy(&o.stderr).into_owned();
     msg.push_str(&String::from_utf8_lossy(&o.stdout));
     (o.status.code().unwrap_or(-1), msg)
 }
 
-/// The log the script wrote in the fake HOME, one line per folder.
+/// The log the script wrote in the fake HOME.
 fn log_lines(home: &Path) -> Vec<String> {
     let p = home.join(".local/state/lucina-cache-sweep.log");
     match fs::read_to_string(&p) {
@@ -89,11 +98,22 @@ fn log_lines(home: &Path) -> Vec<String> {
     }
 }
 
+/// The size pass lines of that log, one per folder. An applied run also ends each of the other two passes with a total line, and
+/// those are what their own tests read: the cap is what marks a folder line of the size pass.
+fn cap_lines(home: &Path) -> Vec<String> {
+    log_lines(home)
+        .into_iter()
+        .filter(|l| l.contains("(cap --limit-kib "))
+        .collect()
+}
+
 #[test]
 fn the_script_sweeps_the_folder_over_the_cap_and_logs_it() {
     let home = tmp("swept");
+    let _home = HomeGuard(&home);
     let target = fake_target(&home);
-    let (code, msg) = run_script(&home, false);
+    // --apply: the size pass reports unless it is given it, and this is the run that has to actually remove.
+    let (code, msg) = run_script(&home, &["--apply"]);
     assert_eq!(code, 0, "{msg}");
     assert!(
         !target.join("debug/deps/old.rlib").exists(),
@@ -109,7 +129,7 @@ fn the_script_sweeps_the_folder_over_the_cap_and_logs_it() {
         target.join("debug/tool").exists(),
         "a binary is never swept: {msg}"
     );
-    let log = log_lines(&home);
+    let log = cap_lines(&home);
     assert_eq!(log.len(), 1, "{log:?}");
     // The line is the run time, the folder, both sizes, what happened, and the cap the sweep really got.
     let line = &log[0];
@@ -138,7 +158,8 @@ fn a_folder_a_build_holds_is_logged_as_in_use_and_stays_whole() {
     // The fake build: this process holds the profile lock, so the sweep must leave the whole target alone.
     let held = fs::OpenOptions::new().write(true).open(&lock).unwrap();
     held.lock().unwrap();
-    let (code, msg) = run_script(&home, false);
+    // --apply, so that staying whole is the lock's doing and not the flag's: a bare run leaves any folder whole, held or not.
+    let (code, msg) = run_script(&home, &["--apply"]);
     drop(held);
     assert_eq!(
         code, 0,
@@ -150,7 +171,7 @@ fn a_folder_a_build_holds_is_logged_as_in_use_and_stays_whole() {
             "an in-use target stays whole: {msg}"
         );
     }
-    let log = log_lines(&home);
+    let log = cap_lines(&home);
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(
         log[0].contains(": in use: not swept (cap --limit-kib 20"),
@@ -168,7 +189,7 @@ fn a_folder_a_build_holds_is_logged_as_in_use_and_stays_whole() {
 fn a_dry_run_names_the_folder_and_removes_nothing() {
     let home = tmp("dry");
     let target = fake_target(&home);
-    let (code, msg) = run_script(&home, true);
+    let (code, msg) = run_script(&home, &["--dry-run"]);
     assert_eq!(code, 0, "{msg}");
     for name in ["old.rlib", "mid.rlib", "new.rlib"] {
         assert!(
@@ -185,19 +206,55 @@ fn a_dry_run_names_the_folder_and_removes_nothing() {
     );
 }
 
+/// The `--dry-run` test above is given the flag; this one is given nothing, which is the shape a hand call takes by accident. The size
+/// pass applies only on `--apply`, so a bare run over a folder that IS past its cap reports the artifact it would drop and leaves the
+/// tree alone.
+#[test]
+fn a_bare_run_reports_a_folder_over_the_cap_and_removes_nothing() {
+    let home = tmp("bare");
+    let _home = HomeGuard(&home);
+    let target = fake_target(&home);
+    let (code, msg) = run_script(&home, &[]);
+    assert_eq!(code, 0, "{msg}");
+    for name in ["old.rlib", "mid.rlib", "new.rlib"] {
+        assert!(
+            target.join("debug/deps").join(name).exists(),
+            "a bare run deletes nothing, not even {name} past the cap: {msg}"
+        );
+    }
+    assert!(
+        target.join("debug/tool").exists(),
+        "and no binary goes: {msg}"
+    );
+    let log = log_lines(&home);
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].contains(": dry run (cap --limit-kib 20 --to-kib 16)"),
+        "the bare run says it was dry, with the caps it was given: {}",
+        log[0]
+    );
+    assert!(
+        msg.contains("would remove 1 build artifacts") && msg.contains("(dry run)"),
+        "the bare run reaches the very artifact an applied run drops, and only names it: {msg}"
+    );
+    assert!(msg.contains("sweep-caches:"), "on stdout too: {msg}");
+}
+
 #[test]
 fn a_landing_folder_is_capped_too_and_a_small_one_is_left_alone() {
     let home = tmp("landing");
+    let _home = HomeGuard(&home);
     fake_target(&home);
     let landing = home.join(".cache/cargo-target/Foo-landing");
     artifact(&landing.join("debug/deps"), "tiny.rlib", 1, 5);
-    let (code, msg) = run_script(&home, false);
+    // --apply, so that "left alone" here means under its cap and not merely without a flag.
+    let (code, msg) = run_script(&home, &["--apply"]);
     assert_eq!(code, 0, "{msg}");
     assert!(
         landing.join("debug/deps/tiny.rlib").exists(),
         "2 KiB is under the 20 KiB cap: {msg}"
     );
-    let log = log_lines(&home);
+    let log = cap_lines(&home);
     assert_eq!(log.len(), 2, "one line per folder: {log:?}");
     assert!(log[0].contains("secretaryios"), "{log:?}");
     assert!(
@@ -212,7 +269,7 @@ fn no_folder_table_means_no_sweep_and_no_failure() {
     let home = tmp("noconf");
     let target = fake_target(&home);
     let missing = home.join("no-such-folder-table.conf");
-    let (code, msg) = run_conf(&home, false, &missing);
+    let (code, msg) = run_conf(&home, &[], &missing);
     assert_eq!(
         code, 0,
         "a host with no table is a host with nothing to cap: {msg}"
@@ -854,6 +911,7 @@ fn the_exclude_keyword_takes_the_loop_build_tree_of_the_unit_or_the_script_or_sa
 #[test]
 fn the_size_pass_reads_its_lines_and_a_broken_exclude_stops_the_run() {
     let home = tmp("idle-exclude-table");
+    let _home = HomeGuard(&home);
     let single = fake_target(&home);
     let conf = home.join("sweep-caches.conf");
     fs::write(
@@ -864,7 +922,9 @@ fn the_size_pass_reads_its_lines_and_a_broken_exclude_stops_the_run() {
         ),
     )
     .unwrap();
-    let (code, msg) = run_conf(&home, false, &conf);
+    // --apply for both runs: an exclude line must not stop the cap above it, and a broken one must stop an applied run
+    // before it reaches the folder it was about to empty.
+    let (code, msg) = run_conf(&home, &["--apply"], &conf);
     assert_eq!(code, 0, "an exclude line is not a bad folder entry: {msg}");
     assert!(
         msg.contains("swept"),
@@ -874,7 +934,7 @@ fn the_size_pass_reads_its_lines_and_a_broken_exclude_stops_the_run() {
 
     let bad = home.join("broken.conf");
     fs::write(&bad, "secretaryios 40\nexclude relative/path\n").unwrap();
-    let (code, msg) = run_conf(&home, false, &bad);
+    let (code, msg) = run_conf(&home, &["--apply"], &bad);
     assert_eq!(code, 2, "a path that is not absolute is refused: {msg}");
     assert!(
         msg.contains("not an absolute path"),
@@ -884,5 +944,4 @@ fn the_size_pass_reads_its_lines_and_a_broken_exclude_stops_the_run() {
         !msg.contains("swept"),
         "the run ends before anything is swept: {msg}"
     );
-    fs::remove_dir_all(&home).ok();
 }

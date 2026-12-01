@@ -376,7 +376,90 @@ pub fn answer(app: &mut App, req: Result<Request, String>) -> serde_json::Value 
                 }
             }
         }
+        // Track B: the shell holds no parameter registry of its own — the row of spaces is published by `lucina-wm` — so the
+        // request is refused rather than dropped.
+        Ok(Request::Params { .. })
+        | Ok(Request::ParamGet { .. })
+        | Ok(Request::ParamSet { .. })
+        | Ok(Request::ParamSetMany { .. })
+        | Ok(Request::ParamWatch { .. }) => lucina_ax::proto::refusal(
+            "not_supported",
+            "the shell offers no parameters of its own",
+            None,
+        ),
+        Ok(Request::Find { query, role, limit }) => {
+            let (snap, _) = build(app);
+            let limit = limit
+                .unwrap_or(lucina_ax::proto::MAX_FIND_MATCHES)
+                .min(lucina_ax::proto::MAX_FIND_MATCHES);
+            lucina_ax::proto::found(
+                "shell",
+                std::process::id(),
+                &snap.version,
+                snap.truncated,
+                snap.find(&query, role.as_deref(), limit),
+            )
+        }
+        Ok(Request::ActBatch { steps, version, .. }) => batch(app, &steps, &version),
+        Ok(Request::ScrollUntil { .. }) => lucina_ax::proto::refusal(
+            "not_supported",
+            "the home screen does not scroll: read it again with ui_tree",
+            None,
+        ),
     }
+}
+
+/// Several of the shell's own actions in one request, each against the screen the step before it left, stopped at the first
+/// one the shell would refuse.
+fn batch(app: &mut App, steps: &[lucina_ax::BatchStep], version: &str) -> serde_json::Value {
+    let pid = std::process::id();
+    if steps.len() > lucina_ax::proto::MAX_BATCH_STEPS {
+        return lucina_ax::proto::refusal(
+            "too_many",
+            &format!(
+                "a batch is at most {} steps: ask again for the rest",
+                lucina_ax::proto::MAX_BATCH_STEPS
+            ),
+            None,
+        );
+    }
+    let mut version = version.to_owned();
+    let mut done: Vec<serde_json::Value> = Vec::new();
+    let mut out = build(app).0.reply(pid);
+    for (i, st) in steps.iter().enumerate() {
+        let (snap, acts) = build(app);
+        match snap.plan(&st.id, &st.action, st.value.as_deref(), &version) {
+            Err(r) => {
+                return lucina_ax::proto::stopped(
+                    r.code(),
+                    &r.why(),
+                    Some(snap.reply(pid)),
+                    &done,
+                    i,
+                );
+            }
+            Ok(p) => {
+                if let Some((_, d)) = acts.iter().find(|(n, _)| *n == p.pending.node) {
+                    run(app, *d, p.pending.act);
+                }
+                app.log(&format!("control: ax batch {i} {}", st.action));
+                let (after, _) = build(app);
+                version = after.version.clone();
+                done.push(serde_json::json!({ "id": st.id, "action": st.action }));
+                out = after.reply(pid);
+            }
+        }
+    }
+    out["done"] = serde_json::json!(
+        done.iter()
+            .filter_map(|d| d["action"].as_str())
+            .collect::<Vec<_>>()
+            .join("+")
+    );
+    out["completed_steps"] = serde_json::json!(done);
+    out["stopped_at"] = serde_json::Value::Null;
+    out["front"] = front(app);
+    out
 }
 
 #[cfg(test)]
@@ -413,11 +496,11 @@ mod tests {
         let (snap, acts) = build(&app);
         // "Open" (the apps page) is always there; the Lucina segment because chat is installed; no tiles on this page.
         for name in ["Open", "Lucina", "Apps"] {
-            let id = snap.find(Role::Button, name).expect(name);
+            let id = snap.find_named(Role::Button, name).expect(name);
             assert!(acts.iter().any(|(n, _)| *n == id), "{name}");
         }
-        assert!(snap.find(Role::Button, "Settings").is_none());
-        let id = snap.find(Role::Button, "Apps").unwrap();
+        assert!(snap.find_named(Role::Button, "Settings").is_none());
+        let id = snap.find_named(Role::Button, "Apps").unwrap();
         let reply = answer(&mut app, act(id, "click", &snap.version));
         assert_eq!(reply["ok"], serde_json::json!(true));
         assert_eq!(app.dash.page, crate::dash::Page::Apps);
@@ -429,11 +512,11 @@ mod tests {
         app.dash.page = crate::dash::Page::Apps;
         let (snap, acts) = build(&app);
         for t in &app.home.tiles {
-            let id = snap.find(Role::Button, &t.title).expect(&t.title);
+            let id = snap.find_named(Role::Button, &t.title).expect(&t.title);
             assert!(acts.iter().any(|(n, _)| *n == id), "{}", t.title);
         }
         for name in ["Restart", "Shut down"] {
-            let id = snap.find(Role::Button, name).unwrap();
+            let id = snap.find_named(Role::Button, name).unwrap();
             let extra = snap.extras.get(&tree::id_text(id)).unwrap();
             assert!(extra.owner_only, "{name}");
             let r = snap.plan(&tree::id_text(id), "click", None, &snap.version);
@@ -446,13 +529,13 @@ mod tests {
         let mut app = App::for_test(1024, 768, test_apps());
         app.dash.page = crate::dash::Page::Apps;
         let (snap, _) = build(&app);
-        let id = snap.find(Role::Button, "Settings").unwrap();
+        let id = snap.find_named(Role::Button, "Settings").unwrap();
         let reply = answer(&mut app, act(id, "click", &snap.version));
         assert_eq!(reply["ok"], serde_json::json!(true));
         assert_eq!(reply["done"], serde_json::json!("click"));
         assert_eq!(app.view, View::Settings);
         let (snap, _) = build(&app);
-        assert!(snap.find(Role::ListBox, "Settings").is_some());
+        assert!(snap.find_named(Role::ListBox, "Settings").is_some());
     }
 
     #[test]
@@ -503,14 +586,14 @@ mod tests {
         // The tree carries the mark as its own label, next to the status line's.
         let (snap, _) = build(&app);
         assert!(
-            snap.find(Role::Label, "Camera on: lucina-app-came")
+            snap.find_named(Role::Label, "Camera on: lucina-app-came")
                 .is_some()
         );
         // Without a capturing program there is no such node.
         app.status.camera = None;
         let (snap, _) = build(&app);
         assert!(
-            snap.find(Role::Label, "Camera on: lucina-app-came")
+            snap.find_named(Role::Label, "Camera on: lucina-app-came")
                 .is_none()
         );
     }
@@ -521,10 +604,10 @@ mod tests {
         app.dash.page = crate::dash::Page::Apps;
         app.confirm = Some((ui::Power::ShutDown, ui::CONFIRM_CANCEL));
         let (snap, _) = build(&app);
-        let id = snap.find(Role::Button, "Settings").unwrap();
+        let id = snap.find_named(Role::Button, "Settings").unwrap();
         let r = snap.plan(&tree::id_text(id), "click", None, &snap.version);
         assert_eq!(r, Err(Refused::Rule(Refusal::Inert)));
-        let cancel = snap.find(Role::Button, "Cancel").unwrap();
+        let cancel = snap.find_named(Role::Button, "Cancel").unwrap();
         let r = snap.plan(&tree::id_text(cancel), "click", None, &snap.version);
         assert_eq!(r, Err(Refused::Rule(Refusal::OwnerOnly)));
     }

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use accesskit::{Action, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::rules::{self, Act, Kind, Refusal, Scope, Target};
 
@@ -39,7 +40,9 @@ pub fn id_text(id: u64) -> String {
 
 pub fn parse_id(s: &str) -> Option<u64> {
     let s = s.trim().trim_start_matches('#');
-    (!s.is_empty() && s.len() <= 16).then(|| u64::from_str_radix(s, 16).ok()).flatten()
+    (!s.is_empty() && s.len() <= 16)
+        .then(|| u64::from_str_radix(s, 16).ok())
+        .flatten()
 }
 
 /// What Juno adds to a node beside AccessKit's fields.
@@ -67,6 +70,10 @@ pub struct Extra {
     /// position. Read it like any value.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub state: bool,
+    /// Behind an open dialog, so nothing reaches it until the dialog is answered. Said here as well as in the text, so that a
+    /// reader that only has the reply (`devd`, LucinaNet) still knows the node is out of reach.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inert: bool,
 }
 
 impl Extra {
@@ -212,7 +219,10 @@ impl Builder {
             index: Some(0),
             id,
             keys: Vec::new(),
-            scope: Scope { private: false, dropped: false },
+            scope: Scope {
+                private: false,
+                dropped: false,
+            },
             kind: Kind::Plain,
             owner_only: false,
             depth: 0,
@@ -277,7 +287,9 @@ impl Builder {
             if out.chars().count() >= 120 {
                 return;
             }
-            let Some(ci) = self.nodes.iter().position(|(id, _)| id == c) else { continue };
+            let Some(ci) = self.nodes.iter().position(|(id, _)| id == c) else {
+                continue;
+            };
             if let Some(l) = self.nodes[ci].1.label() {
                 if !out.is_empty() {
                     out.push_str(" · ");
@@ -317,7 +329,13 @@ impl Builder {
             self.nodes[i].1.set_label(name);
             let id = self.nodes[i].0.0;
             if let Some(f) = self.facts.get_mut(&id) {
-                f.name = self.nodes[i].1.label().unwrap_or_default().chars().take(80).collect();
+                f.name = self.nodes[i]
+                    .1
+                    .label()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect();
             }
         }
     }
@@ -331,6 +349,52 @@ impl Builder {
         while self.stack.len() > depth.max(1) {
             self.close();
         }
+    }
+
+    /// The node open now takes its id from `name` instead of from the place it was put at. A list row does this with the
+    /// entity it shows, so that reordering the rows moves no id: what she was pointing at is still what she points at, and
+    /// everything placed inside follows the row. Nothing may be inside it yet, since a child's id is mixed from its
+    /// parent's; None leaves the positional id alone, which is what happens when the row was already filled or another
+    /// widget holds the name. Some is the id it has now, which is what an action aimed at this node names from then on.
+    pub fn rename_open(&mut self, name: &str) -> Option<u64> {
+        let depth = self.stack.len();
+        if depth < 2 {
+            return None;
+        }
+        let (old, index) = (self.stack[depth - 1].id, self.stack[depth - 1].index);
+        if index.is_some_and(|i| !self.children[i].is_empty()) {
+            return None;
+        }
+        let k = key(name);
+        let parent = &self.stack[depth - 2];
+        let siblings = &parent.keys[..parent.keys.len().saturating_sub(1)];
+        let new = mix(parent.id, k, rules::occurrence(siblings, k));
+        if new == old || !self.seen.insert(new) {
+            return None;
+        }
+        self.seen.remove(&old);
+        if let Some(i) = index {
+            self.nodes[i].0 = NodeId(new);
+            let pi = self.stack[depth - 2].index.unwrap();
+            if let Some(slot) = self.children[pi].iter().position(|c| c.0 == old) {
+                self.children[pi][slot] = NodeId(new);
+            }
+            if let Some(extra) = self.extras.remove(&id_text(old)) {
+                self.extras.insert(id_text(new), extra);
+            }
+            if let Some(facts) = self.facts.remove(&old) {
+                self.facts.insert(new, facts);
+            }
+        }
+        if self.focus == Some(old) {
+            self.focus = Some(new);
+        }
+        self.stack[depth - 1].id = new;
+        let parent = &mut self.stack[depth - 2];
+        if let Some(last) = parent.keys.last_mut() {
+            *last = k;
+        }
+        Some(new)
     }
 
     fn place(&mut self, w: &Widget, container: bool) -> Placed {
@@ -354,7 +418,12 @@ impl Builder {
             && let Some(pi) = parent_index
         {
             let kids = self.children[pi].len().min(u32::MAX as usize) as u32;
-            if !rules::admit(self.nodes.len() as u32, depth, kids, rules::node_limit(false)) {
+            if !rules::admit(
+                self.nodes.len() as u32,
+                depth,
+                kids,
+                rules::node_limit(false),
+            ) {
                 self.truncated = true;
             } else if !self.seen.insert(id) {
                 // Two widgets with the same id: the second stays out of the tree and takes no action.
@@ -400,10 +469,12 @@ impl Builder {
                 owner_only,
                 private: matches!(w.kind, Kind::Private),
                 class: w.destructive.then(|| "destructive".to_owned()),
-                provenance: (w.content || (shown.value && w.value.is_some())).then(|| "content".to_owned()),
+                provenance: (w.content || (shown.value && w.value.is_some()))
+                    .then(|| "content".to_owned()),
                 secret: shown.secret,
                 entity: w.entity.map(|e| e.chars().take(120).collect()),
                 state: false,
+                inert: w.inert,
             };
             if !extra.is_empty() {
                 self.extras.insert(id_text(id), extra);
@@ -417,7 +488,11 @@ impl Builder {
                     inert: w.inert,
                     actions,
                     role: w.role,
-                    name: if shown.name { w.name.chars().take(80).collect() } else { String::new() },
+                    name: if shown.name {
+                        w.name.chars().take(80).collect()
+                    } else {
+                        String::new()
+                    },
                 },
             );
             let pi = parent_index.expect("recorded nodes have a recorded parent");
@@ -440,12 +515,19 @@ impl Builder {
                 name_from_children: w.name_from_children,
             });
         }
-        Placed { id, may_act, recorded }
+        Placed {
+            id,
+            may_act,
+            recorded,
+        }
     }
 
     pub fn finish(mut self) -> Snapshot {
         if self.collisions > 0 {
-            eprintln!("lucina-ax: {}: {} widgets share an id with another and are left out of the tree", self.app, self.collisions);
+            eprintln!(
+                "lucina-ax: {}: {} widgets share an id with another and are left out of the tree",
+                self.app, self.collisions
+            );
         }
         for (i, kids) in std::mem::take(&mut self.children).into_iter().enumerate() {
             if !kids.is_empty() {
@@ -455,7 +537,11 @@ impl Builder {
         let root = self.nodes[0].0;
         let update = TreeUpdate {
             nodes: self.nodes,
-            tree: Some(TreeInfo { root, toolkit_name: Some("lucina-app".into()), toolkit_version: None }),
+            tree: Some(TreeInfo {
+                root,
+                toolkit_name: Some("lucina-app".into()),
+                toolkit_version: None,
+            }),
             tree_id: TreeId::ROOT,
             focus: NodeId(self.focus.unwrap_or(root.0)),
         };
@@ -464,7 +550,12 @@ impl Builder {
 }
 
 fn rect((x, y, w, h): (i32, i32, i32, i32)) -> Rect {
-    Rect { x0: x as f64, y0: y as f64, x1: (x + w.max(0)) as f64, y1: (y + h.max(0)) as f64 }
+    Rect {
+        x0: x as f64,
+        y0: y as f64,
+        x1: (x + w.max(0)) as f64,
+        y1: (y + h.max(0)) as f64,
+    }
 }
 
 /// One node's change between two trees ([`Snapshot::diff`]).
@@ -475,6 +566,9 @@ pub struct Change {
     #[serde(serialize_with = "ser_role")]
     pub role: Role,
     pub name: Option<String>,
+    /// What the field holds now, for the nodes that show a value at all. `None` for a password, for anything held back, and
+    /// for a node that shows no value.
+    pub value: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -483,6 +577,112 @@ pub enum ChangeKind {
     Added,
     Removed,
     Changed,
+}
+
+/// At most this many changes in one [`Snapshot::observe`]: past it a diff says nothing she can act on, and the tree is the
+/// cheaper answer.
+pub const MAX_OBSERVE_CHANGES: usize = 120;
+
+/// One change as the line she reads: what it is, and what it holds now.
+fn change_line(c: &Change) -> String {
+    let name = c.name.clone().unwrap_or_default();
+    match c.kind {
+        ChangeKind::Added => format!("+ [{}] {name}\n", role_name(c.role)),
+        ChangeKind::Removed => format!("- [{}] {name}\n", role_name(c.role)),
+        ChangeKind::Changed => match &c.value {
+            Some(v) => format!(
+                "{} = {v}\n",
+                if name.is_empty() {
+                    role_name(c.role).to_string()
+                } else {
+                    name
+                }
+            ),
+            None => format!("~ [{}] {name}\n", role_name(c.role)),
+        },
+    }
+}
+
+/// One node as a change, read out of the tree it is in. Its name is what the tree shows (the app's own label, and the rules
+/// already held back the drawn text she may not have); its value only comes along when the node shows one at all.
+fn change(kind: ChangeKind, id: u64, n: &Node, tree: &Snapshot) -> Change {
+    let held =
+        n.role() == Role::PasswordInput || tree.extras.get(&id_text(id)).is_some_and(|e| e.secret);
+    Change {
+        kind,
+        id,
+        role: n.role(),
+        name: n.label().map(str::to_owned),
+        value: (!held).then_some(n.value()).flatten().map(str::to_owned),
+    }
+}
+
+/// The actions [`diff`](Snapshot::diff) can see. AccessKit keeps them as a mask and gives no list of them; these are all the
+/// ones a Lucina tree or a page can carry.
+const DIFF_ACTIONS: [Action; 14] = [
+    Action::Click,
+    Action::Focus,
+    Action::Blur,
+    Action::SetValue,
+    Action::ScrollDown,
+    Action::ScrollUp,
+    Action::ScrollIntoView,
+    Action::Expand,
+    Action::Collapse,
+    Action::Increment,
+    Action::Decrement,
+    Action::ShowContextMenu,
+    Action::ReplaceSelectedText,
+    Action::SetTextSelection,
+];
+
+/// Whether two nodes say the same thing: every field but the rectangle, which moves when the screen scrolls or lays out
+/// again and is no news to her.
+fn same_node(a: &Node, b: &Node) -> bool {
+    a.role() == b.role()
+        && a.label() == b.label()
+        && a.value() == b.value()
+        && a.description() == b.description()
+        && a.placeholder() == b.placeholder()
+        && a.url() == b.url()
+        && a.level() == b.level()
+        && a.toggled() == b.toggled()
+        && a.is_selected() == b.is_selected()
+        && a.is_expanded() == b.is_expanded()
+        && a.is_disabled() == b.is_disabled()
+        && a.is_hidden() == b.is_hidden()
+        && a.is_required() == b.is_required()
+        && a.is_read_only() == b.is_read_only()
+        && same_children(a, b)
+        && DIFF_ACTIONS
+            .iter()
+            .all(|act| a.supports_action(*act) == b.supports_action(*act))
+}
+
+/// Whether a node holds the same children: a row that came or went is reported by its own `Added`/`Removed`, so only the
+/// order of the children they share is news about the parent — that is what a sort is.
+fn same_children(a: &Node, b: &Node) -> bool {
+    let (x, y) = (a.children(), b.children());
+    if x == y {
+        return true;
+    }
+    let kept_in = |from: &[NodeId], other: &[NodeId]| -> Vec<u64> {
+        from.iter()
+            .filter(|c| other.contains(c))
+            .map(|c| c.0)
+            .collect()
+    };
+    kept_in(x, y) == kept_in(y, x)
+}
+
+/// A node that is only layout: a container with no name, no value, nothing to do to it and no mark of Juno's. Folding it out
+/// of [`Snapshot::render_pruned`] changes no id, only how far its children are indented.
+fn is_wrapper(n: &Node, actions: &[&str], extra: Option<&Extra>) -> bool {
+    matches!(n.role(), Role::GenericContainer | Role::Group)
+        && n.label().is_none_or(str::is_empty)
+        && n.value().is_none()
+        && actions.is_empty()
+        && extra.is_none_or(|e| e.is_empty())
 }
 
 fn ser_role<S: serde::Serializer>(r: &Role, s: S) -> Result<S::Ok, S::Error> {
@@ -599,6 +799,15 @@ pub fn action_name(a: Action) -> &'static str {
     }
 }
 
+/// A role, or the word she typed for it, in the one form both are compared in: lowercase, separators gone. So `"button"`,
+/// `"Button"` and `"BUTTON"` are one role, and `"list box option"`, `"ListBoxOption"` and `"list_box_option"` are one too.
+fn role_word(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn role_name(r: Role) -> String {
     let d = format!("{r:?}");
     let mut out = String::with_capacity(d.len() + 4);
@@ -618,7 +827,11 @@ fn role_name(r: Role) -> String {
 /// A node another toolkit sends: a password field, or a field it marks secret (`class_name` "secret": Servo's one-time codes and
 /// card numbers), is held back as a password is, whatever value came with it.
 fn kind_of(n: &Node) -> Kind {
-    if n.role() == Role::PasswordInput || n.class_name() == Some("secret") { Kind::Password } else { Kind::Plain }
+    if n.role() == Role::PasswordInput || n.class_name() == Some("secret") {
+        Kind::Password
+    } else {
+        Kind::Plain
+    }
 }
 
 impl Snapshot {
@@ -629,7 +842,14 @@ impl Snapshot {
         facts: HashMap<u64, Facts>,
         truncated: bool,
     ) -> Snapshot {
-        let mut s = Snapshot { app, update, extras, facts, truncated, version: String::new() };
+        let mut s = Snapshot {
+            app,
+            update,
+            extras,
+            facts,
+            truncated,
+            version: String::new(),
+        };
         s.version = s.compute_version();
         s
     }
@@ -637,14 +857,26 @@ impl Snapshot {
     /// A tree another toolkit made (egui's `accesskit_update`, a full tree), made safe by the same rules as ours: a password
     /// field keeps no value and no children, the size limits hold, text is cut. Nodes the root does not reach are dropped.
     pub fn from_update(app: &str, update: &TreeUpdate) -> Snapshot {
-        Snapshot::from_update_with(app, update, &Source { toolkit: "egui", provenance: None, web: false })
+        Snapshot::from_update_with(
+            app,
+            update,
+            &Source {
+                toolkit: "egui",
+                provenance: None,
+                web: false,
+            },
+        )
     }
 
     /// [`from_update`](Self::from_update) for a page or another toolkit: `source.provenance` (`web https://example.org`) goes on
     /// every node with text, and a web page may hold up to [`rules::MAX_WEB_NODES`] nodes.
     pub fn from_update_with(app: &str, update: &TreeUpdate, source: &Source) -> Snapshot {
         let by_id: HashMap<NodeId, &Node> = update.nodes.iter().map(|(i, n)| (*i, n)).collect();
-        let root = update.tree.as_ref().map(|t| t.root).or_else(|| update.nodes.first().map(|n| n.0));
+        let root = update
+            .tree
+            .as_ref()
+            .map(|t| t.root)
+            .or_else(|| update.nodes.first().map(|n| n.0));
         let mut out: Vec<(NodeId, Node)> = Vec::new();
         let mut facts = HashMap::new();
         let mut extras = BTreeMap::new();
@@ -660,10 +892,18 @@ impl Snapshot {
             s.chars().take(keep as usize).collect()
         };
         // Breadth first, so that a cut tree keeps what is near the top.
-        let mut queue: std::collections::VecDeque<(NodeId, Scope, u32)> = std::collections::VecDeque::new();
+        let mut queue: std::collections::VecDeque<(NodeId, Scope, u32)> =
+            std::collections::VecDeque::new();
         let mut seen = HashSet::new();
         if let Some(r) = root {
-            queue.push_back((r, Scope { private: false, dropped: false }, 0));
+            queue.push_back((
+                r,
+                Scope {
+                    private: false,
+                    dropped: false,
+                },
+                0,
+            ));
         }
         let mut index: HashMap<NodeId, usize> = HashMap::new();
         let mut parent_of: HashMap<NodeId, NodeId> = HashMap::new();
@@ -680,8 +920,15 @@ impl Snapshot {
             let siblings = parent_of
                 .get(&id)
                 .and_then(|p| index.get(p))
-                .map_or(0, |&pi| out[pi].1.children().len().min(u32::MAX as usize) as u32);
-            if !rules::admit(out.len() as u32, depth, siblings, rules::node_limit(source.web)) {
+                .map_or(0, |&pi| {
+                    out[pi].1.children().len().min(u32::MAX as usize) as u32
+                });
+            if !rules::admit(
+                out.len() as u32,
+                depth,
+                siblings,
+                rules::node_limit(source.web),
+            ) {
                 truncated = true;
                 continue;
             }
@@ -764,13 +1011,22 @@ impl Snapshot {
                     name: src.label().unwrap_or_default().chars().take(80).collect(),
                 },
             );
-            let has_text = src.label().is_some() || src.description().is_some() || (src.value().is_some() && shown.value);
+            let has_text = src.label().is_some()
+                || src.description().is_some()
+                || (src.value().is_some() && shown.value);
             if has_text || shown.secret {
                 let provenance = match source.provenance {
                     Some(p) if has_text => Some(p.to_owned()),
                     _ => (src.value().is_some() && shown.value).then(|| "content".into()),
                 };
-                extras.insert(id_text(id.0), Extra { provenance, secret: shown.secret, ..Extra::default() });
+                extras.insert(
+                    id_text(id.0),
+                    Extra {
+                        provenance,
+                        secret: shown.secret,
+                        ..Extra::default()
+                    },
+                );
             }
             if let Some(&p) = parent_of.get(&id)
                 && let Some(&pi) = index.get(&p)
@@ -781,14 +1037,80 @@ impl Snapshot {
             out.push((id, node));
         }
         let root = out.first().map(|n| n.0).unwrap_or(NodeId(0));
-        let focus = if index.contains_key(&update.focus) { update.focus } else { root };
+        let focus = if index.contains_key(&update.focus) {
+            update.focus
+        } else {
+            root
+        };
         let update = TreeUpdate {
             nodes: out,
-            tree: Some(TreeInfo { root, toolkit_name: Some(source.toolkit.into()), toolkit_version: None }),
+            tree: Some(TreeInfo {
+                root,
+                toolkit_name: Some(source.toolkit.into()),
+                toolkit_version: None,
+            }),
             tree_id: TreeId::ROOT,
             focus,
         };
         Snapshot::new(app.to_owned(), update, extras, facts, truncated)
+    }
+
+    /// A tree read back from a reply of the socket ([`reply`](Self::reply)'s `update` and `juno`), for a reader that never built
+    /// it: lucina-devd, which compares two screens and shows her one pruned. The app's own `version` and `truncated` come along.
+    /// Nothing the app held back can come back this way: it was never in the reply.
+    pub fn from_reply(reply: &serde_json::Value) -> Option<Snapshot> {
+        let update: TreeUpdate = serde_json::from_value(reply.get("update")?.clone()).ok()?;
+        let extras: BTreeMap<String, Extra> = serde_json::from_value(
+            reply
+                .get("juno")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
+        .unwrap_or_default();
+        let mut facts = HashMap::new();
+        for (id, n) in &update.nodes {
+            let e = extras.get(&id_text(id.0));
+            let kind = if e.is_some_and(|e| e.private) && n.role() != Role::PasswordInput {
+                Kind::Private
+            } else {
+                kind_of(n)
+            };
+            facts.insert(
+                id.0,
+                Facts {
+                    kind,
+                    in_private: e.is_some_and(|e| e.secret),
+                    owner_only: e.is_some_and(|e| e.owner_only),
+                    inert: e.is_some_and(|e| e.inert),
+                    actions: DIFF_ACTIONS
+                        .iter()
+                        .copied()
+                        .filter(|a| n.supports_action(*a))
+                        .collect(),
+                    role: n.role(),
+                    name: n.label().unwrap_or_default().chars().take(80).collect(),
+                },
+            );
+        }
+        Some(Snapshot {
+            app: reply
+                .get("app")
+                .and_then(|v| v.as_str())
+                .unwrap_or("app")
+                .to_owned(),
+            update,
+            extras,
+            facts,
+            truncated: reply
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            version: reply
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+        })
     }
 
     /// Hashes what can be acted on, in order: ids, roles, names and actions of the nodes that take actions. Static text and
@@ -796,7 +1118,9 @@ impl Snapshot {
     fn compute_version(&self) -> String {
         let mut h = FNV_START;
         for (id, n) in &self.update.nodes {
-            let Some(f) = self.facts.get(&id.0) else { continue };
+            let Some(f) = self.facts.get(&id.0) else {
+                continue;
+            };
             if f.actions.is_empty() {
                 continue;
             }
@@ -822,17 +1146,83 @@ impl Snapshot {
 
     /// The node with this id.
     pub fn node(&self, id: u64) -> Option<&Node> {
-        self.update.nodes.iter().find(|(i, _)| i.0 == id).map(|(_, n)| n)
+        self.update
+            .nodes
+            .iter()
+            .find(|(i, _)| i.0 == id)
+            .map(|(_, n)| n)
     }
 
-    /// The first node, depth first, with this role and name: for tests and for finding a button by what it says.
-    pub fn find(&self, role: Role, name: &str) -> Option<u64> {
-        self.update.nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some(name)).map(|(i, _)| i.0)
+    /// The first node, depth first, with this role and exactly this name: for tests and for finding a button by what it says.
+    /// [`find`](Self::find) searches the whole tree for a word instead.
+    pub fn find_named(&self, role: Role, name: &str) -> Option<u64> {
+        self.update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == role && n.label() == Some(name))
+            .map(|(i, _)| i.0)
+    }
+
+    /// Every node whose name or value says `query`, case-insensitively and anywhere in the text: over the whole tree, so the
+    /// rows a list has scrolled out of view are found too. `role` narrows it to one kind of node, named as the text names it
+    /// (`"button"`, `"list box option"`, `"ListBoxOption"` all say the same). At most `limit` come back, in tree order, each
+    /// as `{"id", "role", "name", "value", "actions", "reachable"}`. A value the app held back is in no tree, so it is neither
+    /// matched nor shown.
+    pub fn find(&self, query: &str, role: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
+        let want = role.map(role_word);
+        let q = query.to_lowercase();
+        let mut out = Vec::new();
+        if q.is_empty() {
+            return out;
+        }
+        for (id, n) in &self.update.nodes {
+            if out.len() >= limit {
+                break;
+            }
+            let key = id_text(id.0);
+            let e = self.extras.get(&key);
+            if want
+                .as_deref()
+                .is_some_and(|w| w != role_word(&role_name(n.role())))
+            {
+                continue;
+            }
+            let held = n.role() == Role::PasswordInput || e.is_some_and(|x| x.secret);
+            // Names come from the tree, which already holds back the drawn text of a private area; a value only counts when
+            // the node shows one at all, so nothing held back can come back through a search.
+            let name = n.label();
+            let value = n.value().filter(|_| !held);
+            if !name.is_some_and(|s| s.to_lowercase().contains(&q))
+                && !value.is_some_and(|s| s.to_lowercase().contains(&q))
+            {
+                continue;
+            }
+            let f = self.facts.get(&id.0);
+            let actions: Vec<&str> = f
+                .map(|f| f.actions.iter().map(|a| action_name(*a)).collect())
+                .unwrap_or_default();
+            out.push(serde_json::json!({
+                "id": key,
+                "role": role_name(n.role()),
+                "name": name,
+                "value": value,
+                "actions": actions,
+                "reachable": f.is_some_and(|f| !f.inert && !f.owner_only) && e.is_none_or(|e| !e.owner_only && !e.inert),
+            }));
+        }
+        out
     }
 
     /// Checks Lucina's request against this tree, the one on screen now.
-    pub fn plan(&self, id: &str, action: &str, value: Option<&str>, version: &str) -> Result<Planned, Refused> {
-        let node = parse_id(id).ok_or_else(|| Refused::Bad(format!("{id:?} is not a node id (16 hex digits)")))?;
+    pub fn plan(
+        &self,
+        id: &str,
+        action: &str,
+        value: Option<&str>,
+        version: &str,
+    ) -> Result<Planned, Refused> {
+        let node = parse_id(id)
+            .ok_or_else(|| Refused::Bad(format!("{id:?} is not a node id (16 hex digits)")))?;
         let (act, ax) = parse_action(action).ok_or_else(|| {
             Refused::Bad(format!("no action {action:?}: click, focus, blur, set_value, scroll_down, scroll_up or scroll_into_view"))
         })?;
@@ -849,13 +1239,18 @@ impl Snapshot {
             supports: facts.is_some_and(|f| f.actions.contains(&ax)),
         };
         rules::decide(t, act).map_err(Refused::Rule)?;
-        Ok(Planned { pending: rules::Pending { node, act }, action: ax, value: value.map(str::to_owned) })
+        Ok(Planned {
+            pending: rules::Pending { node, act },
+            action: ax,
+            value: value.map(str::to_owned),
+        })
     }
 
     /// The tree as text, one line per node, for Lucina: role, id, name, value, states and actions. Containers with no name and
     /// no actions are left out and their children moved up.
     pub fn text(&self) -> String {
-        let by_id: HashMap<NodeId, &Node> = self.update.nodes.iter().map(|(i, n)| (*i, n)).collect();
+        let by_id: HashMap<NodeId, &Node> =
+            self.update.nodes.iter().map(|(i, n)| (*i, n)).collect();
         let mut out = String::new();
         let root = self.update.tree.as_ref().map(|t| t.root);
         out.push_str(&format!(
@@ -863,7 +1258,11 @@ impl Snapshot {
             self.app,
             self.version,
             self.len(),
-            if self.truncated { ", cut to the limits" } else { "" }
+            if self.truncated {
+                ", cut to the limits"
+            } else {
+                ""
+            }
         ));
         if let Some(r) = root
             && let Some(n) = by_id.get(&r)
@@ -879,7 +1278,9 @@ impl Snapshot {
         let Some(n) = by_id.get(&id) else { return };
         let facts = self.facts.get(&id.0);
         let extra = self.extras.get(&id_text(id.0));
-        let actions: Vec<&str> = facts.map(|f| f.actions.iter().map(|a| action_name(*a)).collect()).unwrap_or_default();
+        let actions: Vec<&str> = facts
+            .map(|f| f.actions.iter().map(|a| action_name(*a)).collect())
+            .unwrap_or_default();
         let plain = matches!(n.role(), Role::GenericContainer | Role::Group)
             && n.label().is_none()
             && actions.is_empty()
@@ -966,26 +1367,214 @@ impl Snapshot {
         }
     }
 
-    /// What changed from this tree to `newer`, for stage D's `node.changed` events: nodes added, removed, or whose role, name,
-    /// value, states or children changed. Held-back values and text are in neither tree, so they never show up here.
+    /// The tree as Lucina reads it after an action, or when `ui_tree` is asked to be brief: one compact line per node, no
+    /// pixels, and every layout wrapper that says nothing of its own folded away — a `GenericContainer` or `Group` with no
+    /// name, no value, no action and no Juno mark is left out and its children move up into its place.
+    ///
+    /// What a node holds is what [`text`](Self::text) shows, cut down to what she needs to act on: id, role, name, value, the
+    /// states worth knowing and the actions the node takes. Values that are held back are in no tree at all, so they cannot
+    /// show up here either.
+    pub fn render_pruned(&self) -> String {
+        let by_id: HashMap<NodeId, &Node> =
+            self.update.nodes.iter().map(|(i, n)| (*i, n)).collect();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "{}  [version {}, {} nodes{}]\n",
+            self.app,
+            self.version,
+            self.len(),
+            if self.truncated {
+                ", cut to the limits"
+            } else {
+                ""
+            }
+        ));
+        if let Some(r) = self.update.tree.as_ref().map(|t| t.root)
+            && let Some(n) = by_id.get(&r)
+        {
+            for &c in n.children() {
+                self.pruned_line(&by_id, c, 0, &mut out);
+            }
+        }
+        out
+    }
+
+    fn pruned_line(
+        &self,
+        by_id: &HashMap<NodeId, &Node>,
+        id: NodeId,
+        depth: usize,
+        out: &mut String,
+    ) {
+        let Some(n) = by_id.get(&id) else { return };
+        let facts = self.facts.get(&id.0);
+        let extra = self.extras.get(&id_text(id.0));
+        let actions: Vec<&str> = facts
+            .map(|f| f.actions.iter().map(|a| action_name(*a)).collect())
+            .unwrap_or_default();
+        if is_wrapper(n, &actions, extra) {
+            for &c in n.children() {
+                self.pruned_line(by_id, c, depth, out);
+            }
+            return;
+        }
+        let mut l = "  ".repeat(depth);
+        l.push_str(&id_text(id.0));
+        l.push_str(&format!(" [{}] ", role_name(n.role())));
+        if let Some(name) = n.label() {
+            l.push_str(&format!("{name:?} "));
+        }
+        if let Some(v) = n.value() {
+            l.push_str(&format!("value={v:?} "));
+        }
+        if let Some(p) = n.placeholder() {
+            l.push_str(&format!("hint {p:?} "));
+        }
+        if let Some(u) = n.url() {
+            l.push_str(&format!("-> {u} "));
+        }
+        if let Some(lv) = n.level() {
+            l.push_str(&format!("level {lv} "));
+        }
+        if let Some(e) = extra.and_then(|e| e.entity.as_deref()) {
+            l.push_str(&format!("entity {e} "));
+        }
+        let states = self.states(id, n, facts, extra);
+        if !states.is_empty() {
+            l.push_str(&format!("({}) ", states.join(", ")));
+        }
+        if !actions.is_empty() && !facts.is_some_and(|f| f.owner_only || f.inert) {
+            l.push_str(&format!("actions: {}", actions.join(", ")));
+        }
+        out.push_str(l.trim_end());
+        out.push('\n');
+        for &c in n.children() {
+            self.pruned_line(by_id, c, depth + 1, out);
+        }
+    }
+
+    /// What is true of a node, in the words of [`text`](Self::text): its toggled/selected/expanded states, whether it is
+    /// reachable, whether anything of it is held back.
+    fn states(
+        &self,
+        id: NodeId,
+        n: &Node,
+        facts: Option<&Facts>,
+        extra: Option<&Extra>,
+    ) -> Vec<&'static str> {
+        let mut s = Vec::new();
+        match n.toggled() {
+            Some(Toggled::True) => s.push("checked"),
+            Some(Toggled::False) => s.push("unchecked"),
+            Some(Toggled::Mixed) => s.push("mixed"),
+            None => {}
+        }
+        if n.is_selected() == Some(true) {
+            s.push("selected");
+        }
+        match n.is_expanded() {
+            Some(true) => s.push("expanded"),
+            Some(false) => s.push("collapsed"),
+            None => {}
+        }
+        if n.is_required() {
+            s.push("required");
+        }
+        if n.is_read_only() {
+            s.push("read-only");
+        }
+        if n.is_disabled() {
+            s.push("disabled");
+        }
+        if self.update.focus == id {
+            s.push("focused");
+        }
+        if facts.is_some_and(|f| f.inert) || extra.is_some_and(|e| e.inert) {
+            s.push("behind-dialog");
+        }
+        if extra.is_some_and(|e| e.owner_only) {
+            s.push("owner-only");
+        }
+        if extra.and_then(|e| e.class.as_deref()) == Some("destructive") {
+            s.push("destructive");
+        }
+        if n.role() == Role::PasswordInput {
+            s.push("password");
+        } else if extra.is_some_and(|e| e.private) {
+            s.push("private");
+        } else if extra.is_some_and(|e| e.secret) {
+            s.push("secret");
+        }
+        if extra.is_some_and(|e| e.state) {
+            s.push("app-state");
+        }
+        s
+    }
+
+    /// What changed from this tree to `newer`, for stage D's `node.changed` events and for the inline `observe` of an act:
+    /// nodes added, removed, or whose role, name, value, states, actions or children changed. Pixels are not a change: a list
+    /// that scrolls does not report every row. A node of a password field or of a private area is named by its role alone,
+    /// with no name and no value, since what it holds never left the app in the first place.
     pub fn diff(&self, newer: &Snapshot) -> Vec<Change> {
         let old: HashMap<u64, &Node> = self.update.nodes.iter().map(|(i, n)| (i.0, n)).collect();
         let new: HashMap<u64, &Node> = newer.update.nodes.iter().map(|(i, n)| (i.0, n)).collect();
         let mut out = Vec::new();
-        let change = |kind, id: u64, n: &Node| Change { kind, id, role: n.role(), name: n.label().map(str::to_owned) };
         for (id, n) in &newer.update.nodes {
-            match old.get(&id.0) {
-                None => out.push(change(ChangeKind::Added, id.0, n)),
-                Some(o) if *o != n => out.push(change(ChangeKind::Changed, id.0, n)),
-                _ => {}
-            }
+            let key = id_text(id.0);
+            let kind = match old.get(&id.0) {
+                None => ChangeKind::Added,
+                Some(o) if !same_node(o, n) || self.extras.get(&key) != newer.extras.get(&key) => {
+                    ChangeKind::Changed
+                }
+                _ => continue,
+            };
+            out.push(change(kind, id.0, n, newer));
         }
         for (id, n) in &self.update.nodes {
             if !new.contains_key(&id.0) {
-                out.push(change(ChangeKind::Removed, id.0, n));
+                out.push(change(ChangeKind::Removed, id.0, n, self));
             }
         }
         out
+    }
+
+    /// What an action did, in the cheapest reading that says it: the app only answers when she asks, so this rides on the
+    /// reply rather than costing a round trip of her own.
+    ///
+    /// - `{"kind": "same"}` — nothing moved; the tree she has is the tree there now.
+    /// - `{"kind": "diff", "changes": [...], "text": "…"}` — the same nodes, with new values or states: what changed, and no
+    ///   tree.
+    /// - `{"kind": "view", "pruned": "…", "text": "…"}` — nodes came or went (a dialog opened, a page turned, another app
+    ///   came forward): the diff would say nothing useful, so this is the whole tree in her cheapest reading.
+    ///
+    /// A `view` says why in its first line, so she knows the ids she held are partly gone.
+    pub fn observe(&self, newer: &Snapshot) -> serde_json::Value {
+        if self.app != newer.app {
+            return json!({
+                "kind": "view",
+                "pruned": newer.render_pruned(),
+                "text": format!("{} is in front now.\n{}", newer.app, newer.render_pruned()),
+            });
+        }
+        let changes = self.diff(newer);
+        if changes.iter().all(|c| c.kind == ChangeKind::Changed) {
+            if changes.is_empty() {
+                return json!({"kind": "same", "text": "Nothing on screen changed."});
+            }
+            let shown: Vec<&Change> = changes.iter().take(MAX_OBSERVE_CHANGES).collect();
+            let mut text = shown.iter().map(|c| change_line(c)).collect::<String>();
+            if changes.len() > shown.len() {
+                text.push_str(&format!("… and {} more\n", changes.len() - shown.len()));
+            }
+            return json!({
+                "kind": "diff",
+                "changes": shown,
+                "more": changes.len() - shown.len(),
+                "text": text,
+            });
+        }
+        let pruned = newer.render_pruned();
+        json!({"kind": "view", "pruned": pruned, "text": format!("The view changed.\n{pruned}")})
     }
 
     /// The reply to `tree`, and the body of the others.
@@ -1000,5 +1589,379 @@ impl Snapshot {
             "juno": self.extras,
             "update": self.update,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const CLICK: &[Action] = &[Action::Click];
+
+    #[test]
+    fn render_pruned_folds_the_wrappers_and_leaves_the_pixels_out() {
+        let mut b = Builder::new("notes", 800, 600);
+        // Two layout wrappers, one inside the other, with nothing of their own: both go, and the button they hold moves up.
+        let mut row = Widget::new(key("row"), Role::Group);
+        row.bounds = (1234, 2345, 300, 40);
+        let row = b.open(&row).id;
+        let mut card = Widget::new(key("card"), Role::GenericContainer);
+        card.bounds = (1234, 2345, 300, 40);
+        let card = b.open(&card).id;
+        let mut add = Widget::new(key("Add"), Role::Button);
+        add.name = "Add";
+        add.bounds = (1234, 2345, 60, 30);
+        add.actions = CLICK;
+        let add = b.leaf(&add).id;
+        b.close();
+        b.close();
+        // A wrapper that says something stays, and what is inside it stays one level under it.
+        let mut head = Widget::new(key("head"), Role::Group);
+        head.name = "Section";
+        let head = b.open(&head).id;
+        let mut line = Widget::new(key("line"), Role::Label);
+        line.name = "milk";
+        let line = b.leaf(&line).id;
+        b.close();
+        let out = b.finish().render_pruned();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        assert!(
+            !out.contains(&id_text(row)),
+            "the empty group is folded out: {out}"
+        );
+        assert!(
+            !out.contains(&id_text(card)),
+            "the empty container is folded out: {out}"
+        );
+        assert!(
+            !out.contains("1234") && !out.contains("2345"),
+            "no pixels: {out}"
+        );
+        assert_eq!(
+            lines[1],
+            format!("{} [button] \"Add\" actions: click", id_text(add))
+        );
+        assert_eq!(lines[2], format!("{} [group] \"Section\"", id_text(head)));
+        assert_eq!(lines[3], format!("  {} [label] \"milk\"", id_text(line)));
+    }
+
+    #[test]
+    fn render_pruned_keeps_everything_she_must_know_about_a_node() {
+        let mut b = Builder::new("vault", 800, 600);
+        let mut pw = Widget::new(key("pass"), Role::PasswordInput);
+        pw.name = "Password";
+        pw.value = Some("hunter2");
+        pw.kind = Kind::Password;
+        pw.actions = &[Action::Focus, Action::SetValue];
+        let pw = b.leaf(&pw).id;
+        let mut box_ = Widget::new(key("on"), Role::CheckBox);
+        box_.name = "Remember";
+        box_.toggled = Some(true);
+        box_.destructive = true;
+        box_.actions = CLICK;
+        let checked = b.leaf(&box_).id;
+        b.begin_owner_only();
+        let mut approve = Widget::new(key("approve"), Role::Button);
+        approve.name = "Approve";
+        approve.actions = CLICK;
+        let approve = b.leaf(&approve).id;
+        b.end_owner_only();
+        let snap = b.finish();
+        let out = snap.render_pruned();
+        let pw_line = out
+            .lines()
+            .find(|l| l.contains(&id_text(pw)))
+            .expect("the field is there");
+        assert!(
+            pw_line.contains("[password_input] \"Password\""),
+            "{pw_line}"
+        );
+        assert!(pw_line.contains("(password)"), "{pw_line}");
+        assert!(
+            !out.contains("hunter2"),
+            "the value never left the app: {out}"
+        );
+        let box_line = out
+            .lines()
+            .find(|l| l.contains(&id_text(checked)))
+            .expect("the box is there");
+        assert!(box_line.contains("(checked, destructive)"), "{box_line}");
+        let owner = out
+            .lines()
+            .find(|l| l.contains(&id_text(approve)))
+            .expect("the button is there");
+        assert!(
+            owner.contains("(owner-only)") && !owner.contains("actions:"),
+            "{owner}"
+        );
+    }
+
+    /// Two screens of the same app: a value that changed, a state that changed, a node that came, one that went, and one
+    /// that only moved.
+    fn pair() -> (Snapshot, Snapshot) {
+        let build = |second: bool| {
+            let mut b = Builder::new("notes", 800, 600);
+            let mut count = Widget::new(key("count"), Role::Label);
+            count.name = "Count";
+            count.value = Some(if second { "2" } else { "1" });
+            b.leaf(&count);
+            let mut add = Widget::new(key("Add"), Role::Button);
+            add.name = "Add";
+            add.bounds = if second {
+                (90, 90, 60, 30)
+            } else {
+                (10, 10, 60, 30)
+            };
+            add.actions = CLICK;
+            b.leaf(&add);
+            let mut sort = Widget::new(key("Sort"), Role::Button);
+            sort.name = "Sort";
+            sort.selected = Some(second);
+            sort.actions = CLICK;
+            b.leaf(&sort);
+            if second {
+                let mut fresh = Widget::new(key("Fresh"), Role::Button);
+                fresh.name = "Fresh";
+                fresh.actions = CLICK;
+                b.leaf(&fresh);
+            } else {
+                let mut gone = Widget::new(key("Gone"), Role::Label);
+                gone.name = "Gone";
+                b.leaf(&gone);
+            }
+            b.finish()
+        };
+        (build(false), build(true))
+    }
+
+    #[test]
+    fn diff_sees_what_changed_and_not_a_row_that_only_moved() {
+        let (before, after) = pair();
+        let d = before.diff(&after);
+        let names = |k: ChangeKind| -> Vec<String> {
+            d.iter()
+                .filter(|c| c.kind == k)
+                .map(|c| c.name.clone().unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(names(ChangeKind::Added), vec!["Fresh".to_string()]);
+        assert_eq!(names(ChangeKind::Removed), vec!["Gone".to_string()]);
+        assert_eq!(
+            names(ChangeKind::Changed),
+            vec!["Count".to_string(), "Sort".to_string()]
+        );
+        let count = d
+            .iter()
+            .find(|c| c.name.as_deref() == Some("Count"))
+            .expect("count changed");
+        assert_eq!(
+            count.value.as_deref(),
+            Some("2"),
+            "the reply carries the new value"
+        );
+        let j = serde_json::to_value(&d).unwrap();
+        let rows = j.as_array().unwrap();
+        assert_eq!(rows[0]["kind"], json!("changed"), "in tree order");
+        assert_eq!(rows[0]["role"], json!("label"));
+        assert!(
+            rows.iter()
+                .any(|c| c["kind"] == json!("added") && c["name"] == json!("Fresh")),
+            "{j}"
+        );
+        // A node that only moved is no news: the same diff again, with the tree after itself.
+        assert!(after.diff(&after).is_empty());
+    }
+
+    #[test]
+    fn diff_carries_nothing_held_back() {
+        // A field a toolkit marks secret, sent with its value: the value is in no tree, so it is in no diff either. What
+        // changes is the hint under it.
+        let page = |code: &str, hint: &str| {
+            let mut root = Node::new(Role::Window);
+            root.add_action(Action::Click);
+            let mut secret = Node::new(Role::TextInput);
+            secret.set_label("One-time code");
+            secret.set_value(code);
+            secret.set_placeholder(hint);
+            secret.set_class_name("secret");
+            secret.add_action(Action::SetValue);
+            root.set_children(vec![NodeId(2)]);
+            TreeUpdate {
+                nodes: vec![(NodeId(1), root), (NodeId(2), secret)],
+                tree: Some(TreeInfo {
+                    root: NodeId(1),
+                    toolkit_name: None,
+                    toolkit_version: None,
+                }),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+            }
+        };
+        let before = Snapshot::from_update("lucinanet", &page("111111", "Enter the code"));
+        let after =
+            Snapshot::from_update("lucinanet", &page("222222", "Six digits, from your keeper"));
+        let d = before.diff(&after);
+        let field = d
+            .iter()
+            .find(|c| c.id == 2)
+            .expect("the field changed: its states did");
+        assert_eq!(field.kind, ChangeKind::Changed);
+        assert_eq!(
+            field.name.as_deref(),
+            Some("One-time code"),
+            "the app's own label is hers"
+        );
+        assert_eq!(field.value, None, "what it holds is not");
+        let j = serde_json::to_string(&d).unwrap();
+        assert!(!j.contains("111111") && !j.contains("222222"), "{j}");
+        assert!(j.contains("secret") || before.extras[&id_text(2)].secret);
+    }
+
+    #[test]
+    fn find_searches_the_whole_tree_and_skips_what_is_held_back() {
+        let mut b = Builder::new("notes", 800, 600);
+        // A row far below the screen: still in the tree, still found.
+        let mut note = Widget::new(key("note"), Role::ListBoxOption);
+        note.name = "Grocery list";
+        note.bounds = (0, 9000, 200, 40);
+        let note = b.leaf(&note).id;
+        let mut q = Widget::new(key("q"), Role::TextInput);
+        q.name = "Search";
+        q.value = Some("Milk today");
+        q.actions = &[Action::SetValue];
+        let field = b.leaf(&q).id;
+        // Deep inside a private area: the text is held back, the button of its own is not.
+        let mut vault = Widget::new(key("vault"), Role::GenericContainer);
+        vault.name = "Vault";
+        vault.kind = Kind::Private;
+        b.open(&vault);
+        let mut code = Widget::new(key("code"), Role::Label);
+        code.name = "OTP 4711";
+        code.content = true;
+        b.leaf(&code);
+        let mut reveal = Widget::new(key("reveal"), Role::Button);
+        reveal.name = "Reveal";
+        reveal.actions = CLICK;
+        let reveal = b.leaf(&reveal).id;
+        b.close();
+        let snap = b.finish();
+        let hits = snap.find("milk", None, 10);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            hits[0]["id"],
+            json!(id_text(field)),
+            "a value is searched too, case-insensitively"
+        );
+        assert_eq!(hits[0]["role"], json!("text_input"));
+        assert_eq!(
+            snap.find("GROCERY", None, 10).len(),
+            1,
+            "offscreen rows are in the search"
+        );
+        assert_eq!(
+            snap.find("grocery", Some("list box option"), 10)[0]["id"],
+            json!(id_text(note))
+        );
+        assert!(
+            snap.find("grocery", Some("button"), 10).is_empty(),
+            "the role filter narrows"
+        );
+        let deep = snap.find("reveal", Some("Button"), 10);
+        assert_eq!(deep.len(), 1, "{deep:?}");
+        assert_eq!(
+            deep[0]["id"],
+            json!(id_text(reveal)),
+            "a node deep in the tree is found"
+        );
+        assert!(
+            snap.find("4711", None, 10).is_empty(),
+            "held-back text is in no tree to search"
+        );
+        assert_eq!(snap.find("e", None, 2).len(), 2, "the limit holds");
+        assert!(snap.find("", None, 10).is_empty(), "no query is no answer");
+    }
+
+    #[test]
+    fn a_tree_read_back_from_a_reply_renders_and_diffs() {
+        let (before, after) = pair();
+        let got = Snapshot::from_reply(&after.reply(7)).expect("the reply carries a tree");
+        assert_eq!(got.app, after.app);
+        assert_eq!(got.version, after.version);
+        assert_eq!(got.render_pruned(), after.render_pruned());
+        assert_eq!(before.diff(&got).len(), before.diff(&after).len());
+        assert_eq!(
+            got.find("fresh", Some("button"), 10).len(),
+            1,
+            "actions come back through the mask"
+        );
+        assert!(
+            Snapshot::from_reply(&json!({"ok": true})).is_none(),
+            "a reply with no tree is no tree"
+        );
+    }
+
+    /// A list whose rows are keyed by what they show, each holding a button of its own.
+    fn keyed(order: &[&str]) -> Snapshot {
+        let mut b = Builder::new("notes", 800, 600);
+        let mut list = Widget::new(key("list"), Role::ListBox);
+        list.actions = &[Action::Focus];
+        b.open(&list);
+        for name in order {
+            let mut row = Widget::new(key("row"), Role::ListBoxOption);
+            row.name = *name;
+            b.open(&row);
+            assert!(b.rename_open(name).is_some(), "{name} takes the key");
+            let mut edit = Widget::new(key("edit"), Role::Button);
+            edit.name = "Edit";
+            edit.actions = &[Action::Click];
+            b.leaf(&edit);
+            b.close();
+        }
+        b.close();
+        b.finish()
+    }
+
+    #[test]
+    fn a_row_keyed_by_what_it_shows_survives_a_reorder() {
+        let before = keyed(&["One", "Two"]);
+        let after = keyed(&["Two", "One"]);
+        let kids = |s: &Snapshot, id: u64| -> Vec<u64> {
+            s.node(id).unwrap().children().iter().map(|c| c.0).collect()
+        };
+        for name in ["One", "Two"] {
+            let row = before.find_named(Role::ListBoxOption, name).unwrap();
+            let moved = after.find_named(Role::ListBoxOption, name).unwrap();
+            assert_eq!(row, moved, "the row keeps its id: {name}");
+            assert_eq!(
+                kids(&before, row),
+                kids(&after, moved),
+                "and so does the button inside it"
+            );
+        }
+        let mut b = Builder::new("notes", 800, 600);
+        let mut list = Widget::new(key("list"), Role::ListBox);
+        list.actions = &[Action::Focus];
+        b.open(&list);
+        let mut row = Widget::new(key("row"), Role::ListBoxOption);
+        row.name = "One";
+        let row_id = b.open(&row).id;
+        let mut edit = Widget::new(key("edit"), Role::Button);
+        edit.name = "Edit";
+        edit.actions = CLICK;
+        b.leaf(&edit);
+        assert!(
+            b.rename_open("too late").is_none(),
+            "a filled row keeps the id its child was mixed from"
+        );
+        b.close();
+        b.close();
+        let late = b.finish();
+        assert_eq!(
+            late.find_named(Role::ListBoxOption, "One"),
+            Some(row_id),
+            "and the tree is as it was"
+        );
     }
 }

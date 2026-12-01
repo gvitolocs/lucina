@@ -134,13 +134,20 @@ jobs:
         run: |
           cargo install tla-mc --version 0.3.0 --locked
           cargo install tla-checker --version 0.24.11 --locked
-      - name: TLC, the Java cross-check (pinned release)
+      - name: TLC, the Java cross-check (pinned jar)
         if: matrix.phase == 'deep'
         run: |
-          curl -fsSL --retry 5 -o "$HOME/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          # Never the tlaplus release URL: v1.8.0 is a pre-release that tracks master, and tlaplus's own main.yml deletes
+          # and re-uploads its tla2tools.jar on every build (the asset is byte-identical with the `rolling` nightly), so
+          # that URL has no fixed content. The jar is mirrored on a release of this repository instead, which no automation
+          # touches, and is checked against the sha256 below. It is the bytes upstream served as v1.8.0 when this was pinned.
+          # Why a pinned jar at all: docs/ci/VERUS.md, "Pinning".
+          curl -fsSL --retry 5 -o "$HOME/tla2tools.jar" https://github.com/gvitolocs/lucina/releases/download/tla2tools-2026-11-28/tla2tools.jar
           sha256sum "$HOME/tla2tools.jar"
-          # Re-pinned 2026-11-20: upstream rebuilds the rolling v1.8.0 pre-release asset in place (GitHub digest, size 4510915, Main-class tlc2.TLC, build 2026-11-19).
-          expected=fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+          # Pinned 2026-12-01: tlaplus master@40a7882d69f4d99c29b431d53345417a17812625 (= tag v1.8.0), build 2026-11-28T00:44Z,
+          # 4511361 bytes. Its sha1 e8c466109b7b208c25cb8af1ff06cbbbf60ae141 is the one tlaplus publishes for the v1.8.0 asset.
+          # v1.7.4, the newest stable tlaplus release, cannot stand in: its TLC does not know -noGenerateSpecTE, which the runner passes.
+          expected=df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469
           if echo "$expected  $HOME/tla2tools.jar" | sha256sum -c --status; then
             java -version
           else
