@@ -214,3 +214,13 @@ sha256 = "DejaVuSans.ttf b4c632e3cdf9acc7... (759720 B), DejaVuSans-Bold.ttf e1d
 vendored_at = "apps/lucina-app/fonts (mapped read-only from /usr/share/fonts/dejavu by scripts/gui-initramfs.sh, not embedded) and the mono subset in apps/lucina-glass/fonts"
 reason = "the toolkit face before the restyle; after it, the mono face and the per-glyph fallback for Cyrillic, Greek, box drawing and the shell symbols"
 limitations = "no CJK; DejaVuSans has a little emoji, the mono face none. Noto covers the other scripts - scripts/juno-fonts.sh. A font modified by us may not be named with Bitstream or Vera; keeping DejaVu's own name is what upstream does"
+
+[nds-bootstrap]
+url = "https://github.com/DS-Homebrew/nds-bootstrap"
+tag = "v2.17.0"
+rev = "b9044ff2e66d5a522f9678c185f421a603f97d7a"   # the commit the tag points at; verified with `git tag --points-at` on buildhost 2026-12-01
+license = "GPL-3.0"
+verdict = "adapt (full Rust port, not a link: the port lives in `ndsboot/`, run NB-C002 onward)"
+vendored_at = "third_party/nds-bootstrap (read-only oracle, never edited; how it was exported and verified is in its UPSTREAM.md)"
+reason = "Fortuna runs retail DS games from the DSi SD card: nds-bootstrap is the loader that does it on stock hardware, so its cardengine patching, INI configuration and save rules are the behaviour to port. The source is vendored because a porter needs it beside the code, offline, at the exact revision the port was written against"
+limitations = "Port of the retail/ line only (hb/ is vendored as reference, not ported). GPL-3.0 travels: `ndsboot/` is `GPL-3.0-or-later` and its `LICENSE` is upstream's, so anything linking these crates inherits it (D-006, docs/ci/PUBLIC-SYNC.md). No ARM toolchain here - the bare-metal crates build with the pinned nightly's rust-src and rust-lld, not devkitARM"
