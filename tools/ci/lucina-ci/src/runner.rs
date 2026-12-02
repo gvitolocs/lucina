@@ -1161,14 +1161,53 @@ mod tests {
         format!("{}99{}", std::process::id(), k)
     }
 
-    struct Sweep(String);
+    /// Teardown guard for the tests below, which signal real processes. It holds only the pids and the process-group ids
+    /// the test started itself, and takes those down with `kill(2)` (SIGKILL) — never a pattern-based kill of every
+    /// matching command line, which can reach another user's process whose line happens to match and which a lane flags as
+    /// a guard event. A group is held only when the test made that group with `process_group(0)` and read its number from
+    /// its own spawn, so the group it signals is always one it created.
+    struct Sweep {
+        /// Single processes the test spawned directly, named by the pid `Child::id` returned.
+        pids: Vec<i32>,
+        /// Process groups the test created with `process_group(0)`, named by their leader pid read from its own spawn.
+        groups: Vec<i32>,
+    }
+
+    impl Sweep {
+        fn new() -> Self {
+            Sweep {
+                pids: Vec::new(),
+                groups: Vec::new(),
+            }
+        }
+
+        /// A process the test spawned directly, added before anything that can panic after the spawn.
+        fn track(&mut self, pid: u32) {
+            self.pids.push(pid as i32);
+        }
+
+        /// A group the test made itself, added right after the `process_group(0)` spawn that led it.
+        fn track_group(&mut self, pgid: u32) {
+            self.groups.push(pgid as i32);
+        }
+    }
 
     impl Drop for Sweep {
         fn drop(&mut self) {
-            let _ = Command::new("pkill")
-                .args(["-KILL", "-f", &format!("sleep {}$", self.0)])
-                .stderr(Stdio::null())
-                .status();
+            // `signalable` is the deadline's own screen, reused here: it refuses 0, 1, this process, this process's group
+            // and its parent, so no number this guard holds can ever turn into a signal at the check itself.
+            for pid in self.pids.drain(..) {
+                if signalable(pid as u32) {
+                    let _ = kill_now(pid, libc::SIGKILL);
+                }
+            }
+            for pgid in self.groups.drain(..) {
+                // The screen runs on the group's number, which is the leader pid the test read from its own spawn, so the
+                // group signal is aimed at a group the test created and never at the check's own.
+                if signalable(pgid as u32) {
+                    let _ = kill_now(-pgid, libc::SIGKILL);
+                }
+            }
         }
     }
 
@@ -1201,7 +1240,7 @@ mod tests {
         // The syscall route, proven on a real target: no `/bin/kill` is forked, the signal lands, and a pid that is
         // already gone answers `ESRCH`, which the deadline reads as delivered — there is nothing left to reach.
         let m = marker(1);
-        let _sweep = Sweep(m.clone());
+        let mut _sweep = Sweep::new();
         assert!(
             kill_now(i32::MAX, libc::SIGKILL).is_ok(),
             "a target that does not exist is not a failed delivery"
@@ -1212,6 +1251,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
+        _sweep.track(child.id());
         assert!(
             kill_now(pid, libc::SIGKILL).is_ok(),
             "a signal to a process of this user must be delivered"
@@ -1231,13 +1271,14 @@ mod tests {
         // know is the refusal this test can cause on purpose, on a target of its own, without touching another user's
         // process — where a target that is gone answers `ESRCH`, which is NOT a failed delivery.
         let m = marker(3);
-        let _sweep = Sweep(m.clone());
+        let mut _sweep = Sweep::new();
         let mut child = Command::new("sleep")
             .arg(&m)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
+        _sweep.track(child.id());
         let e = kill_now(pid, 999)
             .expect_err("a signal number outside the kernel's table cannot be delivered, and must not look delivered");
         assert!(e.contains("Invalid argument"), "{e}");
@@ -1255,7 +1296,7 @@ mod tests {
         // cgroup, so no walk of this step's tree names it and only a group signal reaches it. Here the same shape without
         // systemd: a shell in a group of its own, holding a child that inherited that group.
         let m = marker(2);
-        let _sweep = Sweep(m.clone());
+        let mut _sweep = Sweep::new();
         let mut child = Command::new("bash")
             .args(["-c", &format!("sleep {m} & wait")])
             .process_group(0)
@@ -1263,6 +1304,9 @@ mod tests {
             .spawn()
             .unwrap();
         let pgid = i32::try_from(child.id()).unwrap();
+        // The guard holds the group this spawn created, so a panic before the group signal below still takes the shell and
+        // the sleeper it backgrounded, both of which inherited the group.
+        _sweep.track_group(child.id());
         let mut seen: u32 = 0;
         for _ in 0..40 {
             let o = Command::new("pgrep")

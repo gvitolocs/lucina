@@ -16,10 +16,14 @@
 //! test that started them, which no other process on the machine carries and which no other test of this one matches:
 //! each test searches the table for its own sleepers only, so the five running side by side cannot see or take each
 //! other's work, and two `Drop` guards sweep what one test owns even when an assertion fails half way — the group of the
-//! `check-fast` it started, and its own sleepers by name. (A copy of `/bin/sleep` under a unique name cannot be the
-//! marker: coreutils dispatches on `argv[0]` and refuses an unknown program name, which is how that shape was ruled out
-//! here. And a sweep of every sleeper of this pid is not a per-test sweep: it takes the sleepers of the tests still
-//! running, which is how a step here came back `ok 1.0s` with its sleeps killed by a thread that had finished.)
+//! `check-fast` it started (each member by its own positive pid, read back from `/proc`), and its own sleepers by the
+//! exact pids the step script recorded into a file this test owns, each re-confirmed against `/proc/<pid>/cmdline`
+//! before it is signalled. Neither guard is a pattern-based kill of every matching command line: that can reach another
+//! user's process, so a straggler the test did not spawn itself is taken by a pid its own script wrote down, through
+//! `kill(2)`. (A copy of `/bin/sleep` under a unique name cannot be the marker: coreutils dispatches on `argv[0]` and
+//! refuses an unknown program name, which is how that shape was ruled out here. And a sweep of every sleeper of this pid
+//! is not a per-test sweep: it takes the sleepers of the tests still running, which is how a step here came back
+//! `ok 1.0s` with its sleeps killed by a thread that had finished.)
 
 use std::fs;
 use std::io::{Read, Write};
@@ -67,10 +71,43 @@ const LIMIT_S: &str = "6";
 /// machine's RAM, so they ask for a cap every runner holds.
 const MEM_CAP_GIB: &str = "1";
 
-/// One sleeper of one test: `sleep <pid><k>`, a duration of days, so a step that outlives its deadline is still
-/// sleeping when the test looks and the time recorded for it is the step's own length, never the bound.
+/// The unique duration of one test's sleeper: this test process's pid followed by the index `k` of the sleeper, a number of
+/// days, so a step that outlives its deadline is still sleeping when the test looks and the time recorded for it is the
+/// step's own length, never the bound.
+fn sleep_dur(k: u32) -> String {
+    format!("{}{k}", std::process::id())
+}
+
+/// One sleeper of one test: `sleep <dur>`, the exact command line the step counts and the guard confirms against.
 fn sleeper(k: u32) -> String {
-    format!("sleep {}{k}", std::process::id())
+    format!("sleep {}", sleep_dur(k))
+}
+
+/// A pidfile one test owns, in its own scratch under `CARGO_TARGET_TMPDIR`. Its step script appends the pid of every
+/// sleeper it starts to this file, and `Markers` reads it back to take those exact pids at teardown. It lives beside (not
+/// inside) the `Case` folder, which is removed earlier, so the guard still finds it after the folder is gone.
+fn pidfile(tag: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("gate03-pids-{tag}-{}.pid", std::process::id()))
+}
+
+/// A plain background sleeper plus a line naming its pid: for a bare `sleep <dur> &`, the job the shell started IS the
+/// sleeper, so `$!` is its number.
+fn bg_recorded(cmd: &str, pids: &Path) -> String {
+    format!("{cmd} & echo $! >>'{}'", pids.display())
+}
+
+/// A sleeper the step does NOT start as its own direct background job — work handed to a nested `systemd-run --scope`, or
+/// detached with `setsid --fork` — recorded by its own pid. The launcher runs this wrapper shell, which writes its own
+/// number to `pids` and then `exec sleep <dur>`, so the process the marker names is the number written here. The `; :` is a
+/// separate no-op command after the `exec`, so it never reaches `sleep` but keeps the wrapper's own command line from
+/// ending in the marker — which is what lets the step's `pgrep 'sleep <dur>$'` count only the exec'd sleeper, exactly the
+/// count measured before the recording existed.
+fn detached_recorded(launcher: &str, dur: &str, pids: &Path) -> String {
+    format!(
+        "{launcher} sh -c 'echo $$ >>\"{}\"; exec sleep {dur}; :' &",
+        pids.display()
+    )
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -184,24 +221,30 @@ fn counted(pat: &str, want: usize) -> String {
 /// and then (measured: the script died on one, and the deadline never arrived). So how many processes the step holds comes
 /// from the scope's own `cgroup.procs`, read line by line with the `read` builtin, and the cap and the charge from
 /// `pids.max` and `pids.current`. No fork is attempted after the fill: the step and the launcher that waits for it share
-/// this cgroup, so a forked kill at the deadline would already have nowhere to go.
-fn fill_body(nested: &str, plain: &str) -> String {
+/// this cgroup, so a forked kill at the deadline would already have nowhere to go. Recording each sleeper's pid into
+/// `pids` is builtin work (`echo` and an append redirect), so it costs the fill no fork.
+fn fill_body(nested: &str, plain: &str, pids: &Path) -> String {
+    let pf = pids.display().to_string();
+    let scope = format!(
+        "systemd-run --user --scope --quiet --collect --unit=gate03-f-$$-{}.scope",
+        std::process::id()
+    );
+    let first = detached_recorded(&scope, nested.trim_start_matches("sleep "), pids);
+    let second = bg_recorded(plain, pids);
     format!(
-        "systemd-run --user --scope --quiet --collect --unit=gate03-f-$$-{}.scope {nested} &\n\
-         {plain} &\n\
+        "{first}\n{second}\n\
          {}\n{}\n{}\n\
          read -r cl < /proc/self/cgroup; cg=/sys/fs/cgroup${{cl#0::}}\n\
          read -r lim < \"$cg/pids.max\"\n\
          i=0; n=0\n\
          while [ $i -lt 400 ]; do\n\
          \ti=$((i+1))\n\
-         \t{plain} &\n\
+         \t{plain} & echo $! >>'{pf}'\n\
          \tn=0; while read -r p; do n=$((n+1)); done < \"$cg/cgroup.procs\"\n\
          \t[ \"$n\" -ge \"$lim\" ] && break\n\
          done\n\
          read -r cur < \"$cg/pids.current\"\n\
          echo \"gate03-fill: $cur $lim $i\"\n",
-        std::process::id(),
         counted(nested, 1),
         counted(plain, 1),
         outside_cgroup(nested),
@@ -434,20 +477,59 @@ impl Drop for Sweep {
     }
 }
 
-/// The sleepers of ONE test, named by their exact marker. A panic half way unwinds this guard, and the marker is unique to
-/// the test that built it: the tests run side by side in one process, so a sweep of every sleeper of this pid would take
-/// the sleepers of the tests still running — which is how a step came back `ok 1.0s`, its sleeps killed by a thread that
-/// had already finished.
-struct Markers(Vec<String>);
+/// The sleepers of ONE test. A step script starts them, so the test process never holds their pids directly; instead the
+/// script appends each sleeper's pid to this test's own `pids` file, and this guard reads that file back and signals only
+/// those numbers. Every pid is re-confirmed before it is touched: `/proc/<pid>/cmdline` must still carry one of this
+/// test's markers, so a number a reaped sleeper left behind (and the kernel may hand to a stranger) is never signalled.
+/// The markers are unique to the test that built them, so a straggler of a neighbour running side by side is left for its
+/// own guard. A panic half way unwinds this, and it kills through `kill(2)` on a known pid — never a pattern kill that
+/// could reach another user's process.
+struct Markers {
+    /// This test's own `sleep <dur>` commands; a recorded pid is ours only if its command line is exactly one of them.
+    markers: Vec<String>,
+    /// The file the step script appends sleeper pids to, owned by this test; removed when the guard drops.
+    pids: PathBuf,
+}
+
+impl Markers {
+    fn new(markers: Vec<String>, pids: PathBuf) -> Self {
+        // Start the file empty so a rerun never reads a stale pid, then hand it to the step script to append to.
+        let _ = fs::write(&pids, b"");
+        Markers { markers, pids }
+    }
+
+    /// Does `pid` still run one of this test's sleepers? `/proc/<pid>/cmdline` is NUL-separated, so a `sleep <dur>` reads
+    /// back as the argv `["sleep", "<dur>"]`; that is compared to this test's own markers, never to the machine.
+    fn is_our_sleeper(&self, pid: u32) -> bool {
+        // Never aim at this process itself, and at nothing that cannot be a pid we may signal (0, 1, past i32).
+        if pid == std::process::id() || !signalable(pid) {
+            return false;
+        }
+        let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let argv: Vec<&str> = raw
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| std::str::from_utf8(a).unwrap_or_default())
+            .collect();
+        self.markers
+            .iter()
+            .any(|m| m.split(' ').collect::<Vec<_>>() == argv)
+    }
+}
 
 impl Drop for Markers {
     fn drop(&mut self) {
-        for m in self.0.iter() {
-            let _ = Command::new("pkill")
-                .args(["-KILL", "-f", &format!("{m}$")])
-                .stderr(Stdio::null())
-                .status();
+        for line in fs::read_to_string(&self.pids).unwrap_or_default().lines() {
+            let Some(pid) = line.trim().parse::<u32>().ok() else {
+                continue;
+            };
+            if self.is_our_sleeper(pid) {
+                kill_sigkill(pid);
+            }
         }
+        let _ = fs::remove_file(&self.pids);
     }
 }
 
@@ -722,8 +804,10 @@ fn a_step_that_ignores_sigterm_is_gone_at_its_deadline() {
         return;
     }
     let s = sleeper(1);
-    let _markers = Markers(vec![s.clone()]);
-    let body = format!("{s} &\n( {s} & ) &\n{}", counted(&s, 2));
+    let pf = pidfile("term");
+    let _markers = Markers::new(vec![s.clone()], pf.clone());
+    let direct = bg_recorded(&s, &pf);
+    let body = format!("{direct}\n( {direct} ) &\n{}", counted(&s, 2));
     let case = setup("term", &body);
     let (_code, out) = run(&case, LIMIT_S);
     assert!(
@@ -830,12 +914,16 @@ fn a_step_that_ends_in_time_is_untouched() {
         return;
     }
     let s = sleeper(3);
-    let _markers = Markers(vec![s.clone()]);
+    let pf = pidfile("ontime");
+    let _markers = Markers::new(vec![s.clone()], pf.clone());
     // `exit 0` before the script's `wait`: the step is meant to end at once and leave a straggler standing, which is what
     // the runner's kill at the end of a step is for.
     let case = setup(
         "ontime",
-        &format!("{s} &\necho gate03-ontime: yes\nexit 0\n"),
+        &format!(
+            "{}\necho gate03-ontime: yes\nexit 0\n",
+            bg_recorded(&s, &pf)
+        ),
     );
     let (_code, out) = run(&case, "20");
     let (ok, secs) = step_line(&out, "diffgate").expect("the diffgate step reported a time");
@@ -864,13 +952,17 @@ fn work_handed_to_a_nested_scope_is_gone_at_its_deadline() {
         return;
     }
     let (nested, plain) = (sleeper(4), sleeper(5));
-    let _markers = Markers(vec![nested.clone(), plain.clone()]);
+    let pf = pidfile("nested");
+    let _markers = Markers::new(vec![nested.clone(), plain.clone()], pf.clone());
     let counts = format!("{}\n{}", counted(&nested, 1), counted(&plain, 1));
+    let scope = format!(
+        "systemd-run --user --scope --quiet --collect --unit=gate03-n-$$-{}.scope",
+        std::process::id()
+    );
     let body = format!(
-        "systemd-run --user --scope --quiet --collect --unit=gate03-n-$$-{}.scope {nested} &\n\
-         {plain} &\n\
-         {}\n{counts}\n",
-        std::process::id(),
+        "{}\n{}\n{}\n{counts}\n",
+        detached_recorded(&scope, &sleep_dur(4), &pf),
+        bg_recorded(&plain, &pf),
         outside_cgroup(&nested),
     );
     let case = setup("nested", &body);
@@ -917,12 +1009,15 @@ fn work_handed_to_a_new_session_is_gone_at_its_deadline() {
         return;
     }
     let (detached, plain) = (sleeper(6), sleeper(7));
-    let _markers = Markers(vec![detached.clone(), plain.clone()]);
+    let pf = pidfile("session");
+    let _markers = Markers::new(vec![detached.clone(), plain.clone()], pf.clone());
     let counts = format!("{}\n{}", counted(&detached, 1), counted(&plain, 1));
     let body = format!(
         // `setsid --fork` (util-linux, on buildhost and on GitHub's ubuntu): the sleeper is a forked child that always has a
         // session of its own, whether or not the shell made the job a group leader.
-        "setsid --fork {detached} &\n{plain} &\n{}\n{counts}\n",
+        "{}\n{}\n{}\n{counts}\n",
+        detached_recorded("setsid --fork", &sleep_dur(6), &pf),
+        bg_recorded(&plain, &pf),
         outside_group(&detached),
     );
     let case = setup("session", &body);
@@ -975,8 +1070,9 @@ fn a_step_that_has_taken_every_task_slot_is_still_gone_at_its_deadline() {
         return;
     }
     let (nested, plain) = (sleeper(8), sleeper(9));
-    let _markers = Markers(vec![nested.clone(), plain.clone()]);
-    let case = setup("tasksfull", &fill_body(&nested, &plain));
+    let pf = pidfile("tasksfull");
+    let _markers = Markers::new(vec![nested.clone(), plain.clone()], pf.clone());
+    let case = setup("tasksfull", &fill_body(&nested, &plain, &pf));
     // `LUCINA_CI_CPU_QUOTA` is the switch the runner already has, and the only one: `run_unit` writes
     // `CPUQuota=<it>,TasksMax=256` on the scope whenever it is set. There is no switch for a smaller `TasksMax`, so the
     // step fills all 256 of them. The value is the production one (`scripts/check-fast` exports `400%`): the task cap,
