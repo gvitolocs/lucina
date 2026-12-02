@@ -56,6 +56,9 @@ pub struct Library {
     entries: Vec<Entry>,
     sorted: bool,
     generation: u32,
+    /// The [`crate::fingerprint`] of the card when this index was walked, stored in the cache so the next boot can
+    /// decide whether the card changed at all (0 = no fingerprint yet, always walk).
+    fingerprint: u64,
 }
 
 impl Default for Library {
@@ -66,7 +69,25 @@ impl Default for Library {
 
 impl Library {
     pub const fn new() -> Self {
-        Library { text: Vec::new(), keys: Vec::new(), dirs: Vec::new(), entries: Vec::new(), sorted: true, generation: 0 }
+        Library {
+            text: Vec::new(),
+            keys: Vec::new(),
+            dirs: Vec::new(),
+            entries: Vec::new(),
+            sorted: true,
+            generation: 0,
+            fingerprint: 0,
+        }
+    }
+
+    /// The [`crate::fingerprint`] the card had when this index was made (0 = never recorded: walk the whole card).
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// Records the card's [`crate::fingerprint`] after a walk, so the cache stores it and the next boot can skip.
+    pub fn set_fingerprint(&mut self, fp: u64) {
+        self.fingerprint = fp;
     }
 
     /// Number of games.
@@ -113,7 +134,11 @@ impl Library {
     /// Adds a file if it is a game (by extension); returns its id until the next sort, or `None` when it is not a
     /// game or does not fit. The index is unsorted until [`Library::finish`].
     pub fn add(&mut self, dir: u16, name: &[u8], size: u64, date: u16) -> Option<u16> {
-        if dir as usize >= self.dirs.len() || name.is_empty() || name.len() > MAX_NAME || self.entries.len() >= MAX_GAMES {
+        if dir as usize >= self.dirs.len()
+            || name.is_empty()
+            || name.len() > MAX_NAME
+            || self.entries.len() >= MAX_GAMES
+        {
             return None;
         }
         let (platform, stem_len) = platform::from_name(name)?;
@@ -151,7 +176,9 @@ impl Library {
         self.entries.sort_by(|a, b| {
             let ka = &keys[a.key as usize..a.key as usize + a.key_len as usize];
             let kb = &keys[b.key as usize..b.key as usize + b.key_len as usize];
-            ka.cmp(kb).then(a.platform.cmp(&b.platform)).then(a.name.cmp(&b.name))
+            ka.cmp(kb)
+                .then(a.platform.cmp(&b.platform))
+                .then(a.name.cmp(&b.name))
         });
         self.sorted = true;
         self.bump();
@@ -167,8 +194,12 @@ impl Library {
         if title.is_empty() {
             return false;
         }
-        let Ok(off) = u32::try_from(self.text.len()) else { return false };
-        let Some((k, kl)) = self.push_key(title) else { return false };
+        let Ok(off) = u32::try_from(self.text.len()) else {
+            return false;
+        };
+        let Some((k, kl)) = self.push_key(title) else {
+            return false;
+        };
         self.text.extend_from_slice(title);
         let e = &mut self.entries[id as usize];
         e.title = off;
@@ -259,8 +290,15 @@ impl Library {
     /// The `n` games played most recently, newest first: the Games screen's "Recently played" row.
     pub fn recent(&self, n: usize, out: &mut Vec<u16>) {
         out.clear();
-        out.extend((0..self.entries.len() as u16).filter(|&id| self.entries[id as usize].played != 0));
-        out.sort_by(|&a, &b| self.entries[b as usize].played.cmp(&self.entries[a as usize].played).then(a.cmp(&b)));
+        out.extend(
+            (0..self.entries.len() as u16).filter(|&id| self.entries[id as usize].played != 0),
+        );
+        out.sort_by(|&a, &b| {
+            self.entries[b as usize]
+                .played
+                .cmp(&self.entries[a as usize].played)
+                .then(a.cmp(&b))
+        });
         out.truncate(n);
     }
 
@@ -337,7 +375,7 @@ pub fn word_rank(key: &[u8], w: &[u8]) -> Option<u8> {
     }
     let mut from = 1;
     while let Some(i) = rules::find(key, w, from) {
-        if prev_char(key, i).map_or(false, |p| !p.is_alphanumeric()) {
+        if prev_char(key, i).is_some_and(|p| !p.is_alphanumeric()) {
             return Some(1);
         }
         from = i + 1;
@@ -349,7 +387,10 @@ pub fn word_rank(key: &[u8], w: &[u8]) -> Option<u8> {
 /// words joined by a NUL byte (no name holds one). A typed `-` stays a word of its own that matches separators.
 pub fn fold_query(raw: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    for w in raw.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()) {
+    for w in raw
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|w| !w.is_empty())
+    {
         if !out.is_empty() {
             out.push(0);
         }
@@ -426,7 +467,11 @@ impl Search {
             && self.filter == filter
             && n >= self.qlen
             && nq[..self.qlen] == self.query[..self.qlen];
-        let mut kept: Vec<(u16, u8)> = Vec::with_capacity(if narrowing { self.matched.len() } else { lib.len() });
+        let mut kept: Vec<(u16, u8)> = Vec::with_capacity(if narrowing {
+            self.matched.len()
+        } else {
+            lib.len()
+        });
         let mut checked = 0usize;
         let mut consider = |id: u16| {
             checked += 1;
@@ -461,7 +506,11 @@ impl Search {
         order.sort_by(|&(a, ra), &(b, rb)| {
             let pa = lib.entries[a as usize].played;
             let pb = lib.entries[b as usize].played;
-            (pa == 0).cmp(&(pb == 0)).then(pb.cmp(&pa)).then(ra.cmp(&rb)).then(a.cmp(&b))
+            (pa == 0)
+                .cmp(&(pb == 0))
+                .then(pb.cmp(&pa))
+                .then(ra.cmp(&rb))
+                .then(a.cmp(&b))
         });
         self.results.extend(order.iter().map(|&(id, _)| id));
         &self.results
@@ -506,13 +555,21 @@ pub(crate) mod tests {
         let gba = l.add_dir(b"/roms/gba").unwrap();
         let gb = l.add_dir(b"/roms/gb").unwrap();
         assert!(l.add(nds, b"Mario Kart DS.nds", 64 << 20, 0x5968).is_some());
-        assert!(l.add(nds, b"New Super Mario Bros.nds", 32 << 20, 0).is_some());
+        assert!(l
+            .add(nds, b"New Super Mario Bros.nds", 32 << 20, 0)
+            .is_some());
         assert!(l.add(gba, b"Golden Sun.gba", 8 << 20, 0).is_some());
-        assert!(l.add(gba, b"Mario & Luigi - Superstar Saga.GBA", 16 << 20, 0).is_some());
+        assert!(l
+            .add(gba, b"Mario & Luigi - Superstar Saga.GBA", 16 << 20, 0)
+            .is_some());
         assert!(l.add(gba, b"example.gba", 16 << 20, 0).is_some());
         assert!(l.add(gb, b"Tetris.gb", 32 << 10, 0).is_some());
-        assert!(l.add(gb, "Example Game.gbc".as_bytes(), 2 << 20, 0).is_some());
-        assert!(l.add(gb, b"Zelda - Link's Awakening DX.gbc", 1 << 20, 0).is_some());
+        assert!(l
+            .add(gb, "Example Game.gbc".as_bytes(), 2 << 20, 0)
+            .is_some());
+        assert!(l
+            .add(gb, b"Zelda - Link's Awakening DX.gbc", 1 << 20, 0)
+            .is_some());
         assert!(l.add(gb, b"Tetris.sav", 8 << 10, 0).is_none());
         assert!(l.add(9, b"x.gb", 1, 0).is_none());
         l.finish();
@@ -520,11 +577,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn titles(l: &Library, ids: &[u16]) -> std::vec::Vec<String> {
-        ids.iter().map(|&i| String::from_utf8(l.title(i).to_vec()).unwrap()).collect()
+        ids.iter()
+            .map(|&i| String::from_utf8(l.title(i).to_vec()).unwrap())
+            .collect()
     }
 
     fn id_of(l: &Library, title: &str) -> u16 {
-        (0..l.len() as u16).find(|&i| l.title(i) == title.as_bytes()).unwrap()
+        (0..l.len() as u16)
+            .find(|&i| l.title(i) == title.as_bytes())
+            .unwrap()
     }
 
     #[test]
@@ -548,16 +609,46 @@ pub(crate) mod tests {
         let n = l.path(0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"/roms/gba/Golden Sun.gba");
         assert_eq!(l.path(0, &mut [0u8; 5]), None);
-        assert_eq!(l.search_key(id_of(&l, "Example Game")), b"pokemon crystal");
-        assert_eq!(l.search_key(id_of(&l, "Zelda - Link's Awakening DX")), b"zelda   link's awakening dx");
+        assert_eq!(
+            l.search_key(id_of(&l, "Example Game")),
+            b"pokemon crystal"
+        );
+        assert_eq!(
+            l.search_key(id_of(&l, "Zelda - Link's Awakening DX")),
+            b"zelda   link's awakening dx"
+        );
     }
 
     #[test]
     fn same_rules_as_names_hit() {
         // For every query and every title, the index's rank is names::hit's rank.
         let l = lib();
-        let queries = ["", "m", "mar", "io", "poke", "pokemon", "POKÉ", "pokemon c", "adv", "link", "zelda dx", "x",
-            "ar", "sun gold", "-", "saga mario", "é", "tet", "qqq", "  mario   kart ", "'s", "a-", "s aw", "&"];
+        let queries = [
+            "",
+            "m",
+            "mar",
+            "io",
+            "poke",
+            "pokemon",
+            "POKÉ",
+            "pokemon c",
+            "adv",
+            "link",
+            "zelda dx",
+            "x",
+            "ar",
+            "sun gold",
+            "-",
+            "saga mario",
+            "é",
+            "tet",
+            "qqq",
+            "  mario   kart ",
+            "'s",
+            "a-",
+            "s aw",
+            "&",
+        ];
         for q in queries {
             for id in 0..l.len() as u16 {
                 let title = core::str::from_utf8(l.title(id)).unwrap();
@@ -580,16 +671,39 @@ pub(crate) mod tests {
         let r = s.set(&l, b"poke", PlatformMask::ALL).to_vec();
         assert_eq!(r, vec![crystal, fire], "played first");
         let r = s.set(&l, b"mar", PlatformMask::ALL).to_vec();
-        assert_eq!(titles(&l, &r), vec!["Mario & Luigi - Superstar Saga", "Mario Kart DS", "New Super Mario Bros"]);
+        assert_eq!(
+            titles(&l, &r),
+            vec![
+                "Mario & Luigi - Superstar Saga",
+                "Mario Kart DS",
+                "New Super Mario Bros"
+            ]
+        );
         let r = s.set(&l, b"", PlatformMask::GBA).to_vec();
-        assert_eq!(titles(&l, &r), vec!["Golden Sun", "Mario & Luigi - Superstar Saga", "example"]);
+        assert_eq!(
+            titles(&l, &r),
+            vec![
+                "Golden Sun",
+                "Mario & Luigi - Superstar Saga",
+                "example"
+            ]
+        );
         assert!(s.set(&l, b"qqq", PlatformMask::ALL).is_empty());
         // The same order names::order gives.
         let r = s.set(&l, b"o", PlatformMask::ALL).to_vec();
         let mut keys: std::vec::Vec<(u16, names::SortKey)> = (0..l.len() as u16)
             .filter_map(|id| {
                 let t = core::str::from_utf8(l.title(id)).unwrap();
-                names::hit("o", t).map(|h| (id, names::SortKey { played: l.entry(id).unwrap().played, rank: h.rank, name: t }))
+                names::hit("o", t).map(|h| {
+                    (
+                        id,
+                        names::SortKey {
+                            played: l.entry(id).unwrap().played,
+                            rank: h.rank,
+                            name: t,
+                        },
+                    )
+                })
             })
             .collect();
         keys.sort_by(|a, b| names::order(&a.1, &b.1));
@@ -604,7 +718,10 @@ pub(crate) mod tests {
         assert_eq!(s.last_checked, l.len());
         let before = s.results().len();
         s.set(&l, b"ma", PlatformMask::ALL);
-        assert_eq!(s.last_checked, before, "only the previous matches are checked");
+        assert_eq!(
+            s.last_checked, before,
+            "only the previous matches are checked"
+        );
         s.set(&l, b"mar", PlatformMask::ALL);
         s.set(&l, b"ma", PlatformMask::ALL); // backspace: a full scan again
         assert_eq!(s.last_checked, l.len());
@@ -644,7 +761,10 @@ pub(crate) mod tests {
         l.finish();
         let t = l.find_key(key).unwrap();
         assert_eq!(l.title(t), "Ætris Classic".as_bytes());
-        assert!(s.set(&l, b"tet", PlatformMask::ALL).is_empty(), "the old title is gone");
+        assert!(
+            s.set(&l, b"tet", PlatformMask::ALL).is_empty(),
+            "the old title is gone"
+        );
         assert_eq!(s.last_checked, l.len(), "a new generation scans again");
         let r = s.set(&l, b"classic", PlatformMask::ALL).to_vec();
         assert_eq!(titles(&l, &r), vec!["Ætris Classic"]);
@@ -658,7 +778,8 @@ pub(crate) mod tests {
         let long = "é".repeat(200); // 400 bytes
         assert!(l.set_title(0, long.as_bytes()));
         l.finish();
-        assert!((0..l.len() as u16).any(|i| l.title(i).len() == 254 && core::str::from_utf8(l.title(i)).is_ok()));
+        assert!((0..l.len() as u16)
+            .any(|i| l.title(i).len() == 254 && core::str::from_utf8(l.title(i)).is_ok()));
         let mut s = Search::new();
         s.set(&l, "ø".repeat(20).as_bytes(), PlatformMask::ALL); // 40 bytes typed
         assert!(s.query().len() <= MAX_QUERY);
@@ -678,7 +799,11 @@ pub(crate) mod tests {
         let mut out = std::vec::Vec::new();
         l.recent(5, &mut out);
         assert!(out.is_empty());
-        let (a, b, c) = (id_of(&l, "Tetris"), id_of(&l, "Golden Sun"), id_of(&l, "Mario Kart DS"));
+        let (a, b, c) = (
+            id_of(&l, "Tetris"),
+            id_of(&l, "Golden Sun"),
+            id_of(&l, "Mario Kart DS"),
+        );
         l.set_played(a, 10);
         l.set_played(b, 30);
         l.set_played(c, 20);
@@ -697,5 +822,52 @@ pub(crate) mod tests {
         for k in before {
             assert!(l.find_key(k).is_some());
         }
+    }
+
+    #[test]
+    fn a_retail_nds_in_an_accented_folder_is_indexed() {
+        // The layout that started this: sd:/Games/Pokemon HeartGold (DA).nds, next to the GBA and
+        // GB ROMs. An accent in the folder, spaces and parentheses in the name; none of it is a
+        // reason to leave the game out of the index.
+        let mut l = Library::new();
+        let d = l.add_dir("/Pokémon".as_bytes()).unwrap();
+        let id = l
+            .add(d, b"Pokemon HeartGold (DA).nds", 128 << 20, 0)
+            .expect("a DS game is a game");
+        let hg = l.key(id);
+        assert!(l.add(d, b"example.gba", 16 << 20, 0).is_some());
+        assert!(l.add(d, b"pokered.gbc", 1 << 20, 0).is_some());
+        l.finish();
+        let id = l.find_key(hg).expect("still there, under its stable key");
+        assert_eq!(l.len(), 3);
+        assert_eq!(l.entry(id).unwrap().platform, Platform::Ds);
+        assert!(
+            !l.entry(id).unwrap().platform.dsi_mode(),
+            "a DS game boots in DS mode"
+        );
+        let mut buf = [0u8; 300];
+        let n = l.path(id, &mut buf).unwrap();
+        assert_eq!(
+            &buf[..n],
+            "/Pokémon/Pokemon HeartGold (DA).nds".as_bytes(),
+            "the path round-trips"
+        );
+        assert_eq!(l.title(id), "Pokemon HeartGold (DA)".as_bytes());
+        assert_eq!(l.search_key(id), "pokemon heartgold (da)".as_bytes());
+        assert!(
+            Search::new()
+                .set(&l, b"heart gold", PlatformMask::DS)
+                .contains(&id),
+            "and search finds it"
+        );
+        // The same folder as the card may store it, one byte per character: still indexed, and the
+        // bytes are untouched on the way out, so the launch can hand them to the loader as they are.
+        let d2 = l.add_dir(b"/Pok\xE9mon").unwrap();
+        let id2 = l
+            .add(d2, b"Pokemon HeartGold (DA).nds", 128 << 20, 0)
+            .unwrap();
+        let n = l.path(id2, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"/Pok\xE9mon/Pokemon HeartGold (DA).nds");
+        assert_eq!(l.search_key(id2), "pokemon heartgold (da)".as_bytes());
     }
 }

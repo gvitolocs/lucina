@@ -17,11 +17,24 @@ pub enum Platform {
 }
 
 impl Platform {
-    pub const ALL: [Platform; 5] = [Platform::Ds, Platform::Dsi, Platform::Gba, Platform::Gb, Platform::Gbc];
+    pub const ALL: [Platform; 5] = [
+        Platform::Ds,
+        Platform::Dsi,
+        Platform::Gba,
+        Platform::Gb,
+        Platform::Gbc,
+    ];
 
     /// The bit of this platform in a [`PlatformMask`].
     pub const fn bit(self) -> u8 {
         1 << (self as u8)
+    }
+
+    /// The DSI_MODE key of the nds-bootstrap INI: a `.nds` is a DS game and boots in DS mode, only
+    /// a `.dsi` (DSi-enhanced or DSi-only) boots in DSi mode. Not a setting - a DS-only game asked
+    /// to run in DSi mode is the classic white screen.
+    pub const fn dsi_mode(self) -> bool {
+        matches!(self, Platform::Dsi)
     }
 
     /// Whether games for this platform carry a DS banner (icon, palette and titles) Fortuna can read.
@@ -99,7 +112,10 @@ pub fn from_name(name: &[u8]) -> Option<(Platform, usize)> {
 }
 
 fn eq_ascii(a: &[u8], lower: &[u8]) -> bool {
-    a.len() == lower.len() && a.iter().zip(lower).all(|(&x, &y)| crate::rules::fold(x) == y)
+    a.len() == lower.len()
+        && a.iter()
+            .zip(lower)
+            .all(|(&x, &y)| crate::rules::fold(x) == y)
 }
 
 #[cfg(test)]
@@ -118,6 +134,24 @@ mod tests {
     }
 
     #[test]
+    fn dsi_mode_is_the_platform_not_a_preference() {
+        assert!(
+            !Platform::Ds.dsi_mode(),
+            "a DS game in DSi mode white-screens"
+        );
+        assert!(Platform::Dsi.dsi_mode());
+        assert!(!Platform::Gba.dsi_mode());
+        assert!(!from_name(b"Pokemon HeartGold (DA).nds")
+            .unwrap()
+            .0
+            .dsi_mode());
+        assert!(from_name(b"Pokemon HeartGold (DA).dsi")
+            .unwrap()
+            .0
+            .dsi_mode());
+    }
+
+    #[test]
     fn not_games() {
         assert_eq!(from_name(b".nds"), None);
         assert_eq!(from_name(b"readme.txt"), None);
@@ -130,7 +164,18 @@ mod tests {
     #[test]
     fn agrees_with_names_kind() {
         use crate::names::{kind, Kind};
-        for n in ["a.nds", "B.DSI", "c.gba", "d.gb", "e.GBC", "f.txt", ".nds", "g", "h.nds.bak", "i.png"] {
+        for n in [
+            "a.nds",
+            "B.DSI",
+            "c.gba",
+            "d.gb",
+            "e.GBC",
+            "f.txt",
+            ".nds",
+            "g",
+            "h.nds.bak",
+            "i.png",
+        ] {
             let ours = from_name(n.as_bytes()).map(|(p, _)| p.runner());
             let theirs = match kind(n, false) {
                 Kind::Game(r) => Some(r),

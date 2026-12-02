@@ -141,6 +141,41 @@ pub struct Entry<'a> {
     pub size: u64,
     /// FAT date of the last change.
     pub date: u16,
+    /// A DS game's own icon, when it is loaded (never read for a list).
+    pub art: Option<Art<'a>>,
+}
+
+/// A blank row icon: the row's glyph is drawn by the game's own icon instead.
+static BLANK_16: Icon = Icon {
+    size: 16,
+    data: &[0; 128],
+};
+
+/// A banner icon at 16x16 for a list row, in the banner format (the top left quarter of the 32x32 holds it): the
+/// first opaque pixel of each 2x2 block, so thin lines survive.
+pub fn art_small(tiles: &[u8; 512]) -> [u8; 512] {
+    let px = |x: usize, y: usize| -> u8 {
+        let i = ((y / 8) * 4 + x / 8) * 64 + (y % 8) * 8 + x % 8;
+        let b = tiles[i / 2];
+        if i.is_multiple_of(2) {
+            b & 15
+        } else {
+            b >> 4
+        }
+    };
+    let mut out = [0u8; 512];
+    for y in 0..16 {
+        for x in 0..16 {
+            let n = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .iter()
+                .map(|&(dx, dy)| px(2 * x + dx, 2 * y + dy))
+                .find(|&n| n != 0)
+                .unwrap_or(0);
+            let i = ((y / 8) * 4 + x / 8) * 64 + (y % 8) * 8 + x % 8;
+            out[i / 2] |= if i.is_multiple_of(2) { n } else { n << 4 };
+        }
+    }
+    out
 }
 
 pub fn kind_icon(k: Kind) -> &'static Icon {
@@ -162,7 +197,15 @@ pub fn entry_line(out: &mut impl Write, e: &Entry, this_year: u16) {
         // the row's glyph already says the system
         Kind::Game(_) => write!(out, "{}", Size(e.size)),
         _ if e.date == 0 => write!(out, "{}", Size(e.size)),
-        _ => write!(out, "{} · {}", Size(e.size), Day { fat: e.date, this_year }),
+        _ => write!(
+            out,
+            "{} · {}",
+            Size(e.size),
+            Day {
+                fat: e.date,
+                this_year
+            }
+        ),
     };
 }
 
@@ -184,7 +227,16 @@ pub fn cover(cv: &mut Canvas, bx: Rect, gm: &Game) -> Rect {
         // no art: the generated card is the icon, its title drawn in (whole words, two lines at most)
         (None, false) => {
             cv.icon(gm.system.icon(12), r.x + 4, r.y + 4, INK_2);
-            cv.text_wrap(s::FOOTNOTE, r.x + 4, r.y + 30, gm.name_shown(), r.w - 7, 2, 10, INK);
+            cv.text_wrap(
+                s::FOOTNOTE,
+                r.x + 4,
+                r.y + 30,
+                gm.name_shown(),
+                r.w - 7,
+                2,
+                10,
+                INK,
+            );
         }
     }
     r
@@ -192,37 +244,89 @@ pub fn cover(cv: &mut Canvas, bx: Rect, gm: &Game) -> Rect {
 
 // ---- Files --------------------------------------------------------------------------------------------------------
 
-/// The Files list: an up row when inside a folder, then the entries from `first` of `total`; `focus` is a slot.
-pub fn files(cv: &mut Canvas, parent: Option<&str>, entries: &[Entry], first: usize, total: usize, this_year: u16, focus: Option<i32>) {
+/// Rows a Files screen shows under its search field.
+pub const FILE_ROWS: usize = l::LIST_ROWS as usize - 1;
+
+/// The Files list: the search field on top ("Search <scope>"), an up row when inside a folder, then the entries from
+/// `first` of `total`. `focus` is a slot: 0 the field, 1.. the rows, -1 the tabs.
+#[allow(clippy::too_many_arguments)]
+pub fn files(
+    cv: &mut Canvas,
+    scope: &str,
+    parent: Option<&str>,
+    entries: &[Entry],
+    first: usize,
+    total: usize,
+    this_year: u16,
+    focus: Option<i32>,
+) {
     s::bottom_backdrop(cv);
-    const N: usize = l::LIST_ROWS as usize;
+    const N: usize = FILE_ROWS;
+    let field = l::FILES_SEARCH;
+    let mut hint = Buf::<48>::new();
+    let _ = write!(hint, "Search {scope}");
+    search_glyph_field(cv, field, hint.s(), INK_2, s::FOOTNOTE);
+    if focus == Some(0) {
+        s::focus(cv, field.x, field.y, field.w, field.h, field.h / 2);
+    }
     let up = parent.is_some() as usize;
     let shown = (N - up).min(entries.len());
     let mut vals: [Buf<32>; N] = core::array::from_fn(|_| Buf::new());
     for (i, e) in entries[..shown].iter().enumerate() {
         entry_line(&mut vals[up + i], e, this_year);
     }
-    let blank = Row { icon: &ic::FILE_16, label: "", ok: None, value: "", opens: false };
+    let blank = Row {
+        icon: &ic::FILE_16,
+        label: "",
+        ok: None,
+        value: "",
+        opens: false,
+    };
     let mut rows = [blank; N];
     if let Some(p) = parent {
-        rows[0] = Row { icon: &ic::BACK_16, label: p, ok: None, value: "", opens: false };
+        rows[0] = Row {
+            icon: &ic::BACK_16,
+            label: p,
+            ok: None,
+            value: "",
+            opens: false,
+        };
     }
     for (i, e) in entries[..shown].iter().enumerate() {
-        rows[up + i] = Row { icon: kind_icon(e.kind), label: e.name, ok: None, value: vals[up + i].s(), opens: e.kind == Kind::Folder };
+        rows[up + i] = Row {
+            icon: if e.art.is_some() {
+                &BLANK_16
+            } else {
+                kind_icon(e.kind)
+            },
+            label: e.name,
+            ok: None,
+            value: vals[up + i].s(),
+            opens: e.kind == Kind::Folder,
+        };
     }
     let n = up + shown;
     if n == 0 {
-        cv.text_centre(s::BODY, SCREEN_W / 2, 60, "This folder is empty", INK_2);
+        cv.text_centre(s::BODY, SCREEN_W / 2, 70, "This folder is empty", INK_2);
     }
-    screens::rows(cv, &rows[..n], 0, focus);
+    screens::rows(cv, &rows[..n], 1, focus);
+    for (i, e) in entries[..shown].iter().enumerate() {
+        if let Some(a) = e.art {
+            let b = l::row(1 + (up + i) as i32);
+            cv.art(&art_small(a.tiles), a.palette, b.x + 8, b.y + 4, 1);
+        }
+    }
     // the scroll mark in the right margin
     if total > shown && n > 0 {
-        let card = l::row(0);
+        let card = l::row(1);
         let (x, top, h) = (card.right() + 2, card.y + 4, n as i32 * l::ROW_H - 8);
         cv.pill(x, top, 2, h, s::HAIR);
         let len = (h * shown as i32 / total as i32).max(8);
         let pos = (h - len) * first as i32 / (total - shown).max(1) as i32;
+        // the thumb is an overlay: it moves with the list, the shapes around it do not, so a scroll keeps the base
+        cv.begin_overlay();
         cv.pill(x, top + pos, 2, len, INK_3);
+        cv.end_overlay();
     }
     screens::tab_bar(cv, l::TAB_FILES, focus == Some(-1));
 }
@@ -230,7 +334,15 @@ pub fn files(cv: &mut Canvas, parent: Option<&str>, entries: &[Entry], first: us
 /// Files' top screen: where you are (the breadcrumb and the folder's name in the display face, its facts in one line),
 /// and the focused entry.
 #[allow(clippy::too_many_arguments)]
-pub fn folder_top(cv: &mut Canvas, bar: &Bar, crumbs: &[&str], name: &str, facts: &str, sel: Option<&Entry>, this_year: u16) {
+pub fn folder_top(
+    cv: &mut Canvas,
+    bar: &Bar,
+    crumbs: &[&str],
+    name: &str,
+    facts: &str,
+    sel: Option<&Entry>,
+    this_year: u16,
+) {
     s::top_backdrop(cv);
     screens::strip(cv, bar);
     let gx = l::EDGE;
@@ -241,10 +353,24 @@ pub fn folder_top(cv: &mut Canvas, bar: &Bar, crumbs: &[&str], name: &str, facts
         let _ = write!(crumb, "{c} › ");
     }
     if !crumbs.is_empty() {
-        cv.text_fit(s::FOOTNOTE, head.x + 12, head.y + 16, crumb.s(), head.w - 24, INK_2);
+        cv.text_fit(
+            s::FOOTNOTE,
+            head.x + 12,
+            head.y + 16,
+            crumb.s(),
+            head.w - 24,
+            INK_2,
+        );
     }
     cv.text_fit(s::DISPLAY, head.x + 10, head.y + 46, name, head.w - 20, INK);
-    cv.text(s::FOOTNOTE, head.x + 12, head.y + 64, facts, INK_2);
+    cv.text_fit(
+        s::FOOTNOTE,
+        head.x + 12,
+        head.y + 64,
+        facts,
+        head.w - 24,
+        INK_2,
+    );
     // the focused entry's card, for a file only: a folder's name is already the row
     if let Some(e) = sel.filter(|e| e.kind != Kind::Folder) {
         let card = Rect::new(gx, head.bottom() + gx, head.w, 44);
@@ -257,7 +383,14 @@ pub fn folder_top(cv: &mut Canvas, bar: &Bar, crumbs: &[&str], name: &str, facts
             Kind::Other => &ic::FILE_24,
         };
         cv.icon(icon, card.x + 10, card.y + 10, INK_2);
-        cv.text_fit(s::HEADLINE, card.x + 42, card.y + 19, e.name, card.w - 52, INK);
+        cv.text_fit(
+            s::HEADLINE,
+            card.x + 42,
+            card.y + 19,
+            e.name,
+            card.w - 52,
+            INK,
+        );
         let mut line = Buf::<48>::new();
         entry_line(&mut line, e, this_year);
         cv.text(s::FOOTNOTE, card.x + 42, card.y + 33, line.s(), INK_2);
@@ -283,14 +416,27 @@ pub enum GamesFocus {
     Tabs,
 }
 
-fn search_glyph_field(cv: &mut Canvas, r: Rect, text: &str, ink: crate::canvas::Rgba, f: &'static Font) -> i32 {
+pub(crate) fn search_glyph_field(
+    cv: &mut Canvas,
+    r: Rect,
+    text: &str,
+    ink: crate::canvas::Rgba,
+    f: &'static Font,
+) -> i32 {
     s::glass(cv, r.x, r.y, r.w, r.h, r.h / 2);
     cv.icon(&ic::SEARCH_12, r.x + 8, r.y + 6, INK_2);
     cv.text_fit(f, r.x + 24, r.y + 16, text, r.w - 30, ink)
 }
 
 /// The Games screen: search, the platform filters, two lines of the cover grid from `first`, the tab bar.
-pub fn games(cv: &mut Canvas, filter: usize, lines: &[Line], first: usize, focus: Option<GamesFocus>, indexing: Option<u32>) {
+pub fn games(
+    cv: &mut Canvas,
+    filter: usize,
+    lines: &[Line],
+    first: usize,
+    focus: Option<GamesFocus>,
+    indexing: Option<u32>,
+) {
     s::bottom_backdrop(cv);
     search_glyph_field(cv, l::SEARCH, "Search", INK_2, s::FOOTNOTE);
     if focus == Some(GamesFocus::Search) {
@@ -346,41 +492,92 @@ pub fn games(cv: &mut Canvas, filter: usize, lines: &[Line], first: usize, focus
     screens::tab_bar(cv, l::TAB_GAMES, focus == Some(GamesFocus::Tabs));
 }
 
-/// The top screen in Games and Files: the selected game, large, with the round Play (A plays it).
+/// The top screen in Games and Files: the selected game (cover, title, when it was played) and under it a card with
+/// its platform, size and folder. Content and status only: the top screen takes no touch, so no button here (a game
+/// starts with A or a tap on its cover below). The cover is an overlay: its shape changes with the game, the card around
+/// it does not, so a d-pad move redraws the cover and the text, not the whole top screen.
 pub fn game_card(cv: &mut Canvas, bar: &Bar, gm: &Game) {
     s::top_backdrop(cv);
     screens::strip(cv, bar);
-    let card = Rect::new(l::EDGE, 18, SCREEN_W - 2 * l::EDGE, SCREEN_H - 24);
+    let card = Rect::new(l::EDGE, 18, SCREEN_W - 2 * l::EDGE, CARD_H);
     s::material(cv, card.x, card.y, card.w, card.h, l::PANEL_R);
-    // content and status only: the top screen takes no touch, so no button here (a game starts with A or a tap on
-    // its cover below). The cover is as tall as its shape needs, centred on the card, the title beside its top. It is
-    // an overlay: its shape changes with the game, the card around it does not, so a d-pad move redraws the cover and
-    // the text, not the whole top screen.
-    let (aw, ah) = gm.system.aspect();
-    let shape = l::fit(Rect::new(0, 0, CARD_COVER_W, card.h - 20), aw, ah);
     cv.begin_overlay();
-    let c = cover(cv, Rect::new(card.x + 10, card.y + (card.h - shape.h) / 2, CARD_COVER_W, shape.h), gm);
+    let c = cover(
+        cv,
+        Rect::new(card.x + 10, card.y + 8, CARD_COVER, CARD_COVER),
+        gm,
+    );
     cv.end_overlay();
-    let x = c.right() + 12;
+    let x = card.x + 10 + CARD_COVER + 12;
     let w = card.right() - 10 - x;
     let n = cv.text_wrap(s::GAME_TITLE, x, c.y + 20, gm.name_shown(), w, 3, 18, INK);
     let y = c.y + 20 + (n - 1) * 18;
-    // the platform as its glyph, then when it was last played
-    cv.icon(gm.system.icon(12), x, y + 9, INK_2);
     let mut when = Buf::<24>::new();
     played(&mut when, gm.played_ago);
-    cv.text(s::FOOTNOTE, x + 16, y + 18, when.s(), INK_2);
+    cv.text_fit(s::FOOTNOTE, x, y + 18, when.s(), w, INK_2);
+
+    // the facts: platform, size, folder (a built-in game has no size or folder to give)
+    let det = Rect::new(
+        l::EDGE,
+        card.bottom() + l::GAP,
+        card.w,
+        SCREEN_H - l::EDGE - (card.bottom() + l::GAP),
+    );
+    s::material(cv, det.x, det.y, det.w, det.h, l::PANEL_R);
+    let mut size = Buf::<16>::new();
+    if gm.size > 0 {
+        let _ = write!(size, "{}", fortuna_library::Size(gm.size));
+    } else {
+        let _ = write!(size, "Built in");
+    }
+    let facts: [(&str, &str); 3] = [
+        ("Platform", gm.system.name()),
+        ("Size", size.s()),
+        ("Folder", gm.folder),
+    ];
+    let mut slot = 0;
+    for (label, value) in facts {
+        if value.is_empty() {
+            continue;
+        }
+        let base = det.y + 25 + slot * 24;
+        if slot > 0 {
+            cv.fill(det.x + 10, base - 17, det.w - 20, 1, s::HAIR);
+        }
+        let lw = cv.text(s::CAPTION, det.x + 10, base, label, INK_2);
+        cv.text_right_fit(
+            s::BODY,
+            det.right() - 10,
+            base,
+            value,
+            det.w - 20 - lw - 10,
+            INK,
+        );
+        slot += 1;
+    }
 }
 
-/// The width of the top card's cover.
-const CARD_COVER_W: i32 = 112;
+/// The box the top card's cover is fitted into, and the card's height (the cover with 8 px above and below).
+const CARD_COVER: i32 = 64;
+const CARD_H: i32 = CARD_COVER + 16;
 
 // ---- search -------------------------------------------------------------------------------------------------------
 
 /// A name with the matched letters in the accent; plain and ellipsised when it does not fit.
 #[allow(clippy::too_many_arguments)]
-fn text_hit(cv: &mut Canvas, f: &'static Font, x: i32, y: i32, t: &str, h: Hit, max: i32) -> i32 {
-    let ok = h.start < h.end && h.end <= t.len() && t.is_char_boundary(h.start) && t.is_char_boundary(h.end);
+pub(crate) fn text_hit(
+    cv: &mut Canvas,
+    f: &'static Font,
+    x: i32,
+    y: i32,
+    t: &str,
+    h: Hit,
+    max: i32,
+) -> i32 {
+    let ok = h.start < h.end
+        && h.end <= t.len()
+        && t.is_char_boundary(h.start)
+        && t.is_char_boundary(h.end);
     if !ok || f.width(t) > max {
         return cv.text_fit(f, x, y, t, max, INK);
     }
@@ -394,12 +591,30 @@ fn text_hit(cv: &mut Canvas, f: &'static Font, x: i32, y: i32, t: &str, h: Hit, 
 fn result_rows(cv: &mut Canvas, top: i32, results: &[(Game, Hit)], max_rows: usize) {
     // the panel and its separators are the same however many match, so typing redraws only the rows' contents
     let n = results.len().min(max_rows) as i32;
-    s::material(cv, l::EDGE, top, SCREEN_W - 2 * l::EDGE, max_rows as i32 * l::ROW_H, l::PANEL_R);
+    s::material(
+        cv,
+        l::EDGE,
+        top,
+        SCREEN_W - 2 * l::EDGE,
+        max_rows as i32 * l::ROW_H,
+        l::PANEL_R,
+    );
     for i in 1..max_rows as i32 {
-        cv.fill(l::EDGE + 30, top + i * l::ROW_H, SCREEN_W - 2 * l::EDGE - 30, 1, s::HAIR);
+        cv.fill(
+            l::EDGE + 30,
+            top + i * l::ROW_H,
+            SCREEN_W - 2 * l::EDGE - 30,
+            1,
+            s::HAIR,
+        );
     }
     for (i, (gm, h)) in results.iter().take(n as usize).enumerate() {
-        let b = Rect::new(l::EDGE, top + i as i32 * l::ROW_H, SCREEN_W - 2 * l::EDGE, l::ROW_H);
+        let b = Rect::new(
+            l::EDGE,
+            top + i as i32 * l::ROW_H,
+            SCREEN_W - 2 * l::EDGE,
+            l::ROW_H,
+        );
         cv.icon(gm.system.icon(16), b.x + 8, b.y + 4, INK_2);
         let mut meta = Buf::<24>::new();
         match gm.played_ago {
@@ -416,7 +631,15 @@ fn result_rows(cv: &mut Canvas, top: i32, results: &[(Game, Hit)], max_rows: usi
         }
         let right = b.right() - 9;
         let mw = cv.text_right(s::FOOTNOTE, right, b.y + 16, meta.s(), INK_2);
-        text_hit(cv, s::BODY, b.x + 30, b.y + 16, gm.name_shown(), *h, right - mw - 6 - (b.x + 30));
+        text_hit(
+            cv,
+            s::BODY,
+            b.x + 30,
+            b.y + 16,
+            gm.name_shown(),
+            *h,
+            right - mw - 6 - (b.x + 30),
+        );
     }
 }
 
@@ -442,7 +665,10 @@ pub fn keyboard(cv: &mut Canvas, shift: bool, pressed: Option<Key>) {
         }
         let mut one = [0u8; 4];
         let (label, icon): (&str, Option<&Icon>) = match k {
-            Key::Char(ch) => (((if shift { ch.to_ascii_uppercase() } else { ch }) as char).encode_utf8(&mut one), None),
+            Key::Char(ch) => (
+                ((if shift { ch.to_ascii_uppercase() } else { ch }) as char).encode_utf8(&mut one),
+                None,
+            ),
             Key::Shift => ("", Some(&ic::SHIFT_12)),
             Key::Back => ("", Some(&ic::ERASE_16)),
             Key::Symbols => ("123", None),
@@ -452,18 +678,44 @@ pub fn keyboard(cv: &mut Canvas, shift: bool, pressed: Option<Key>) {
         match icon {
             Some(i) => {
                 let sz = i.size as i32;
-                cv.icon(i, r.cx() - sz / 2, r.cy() - sz / 2, if shift && k == Key::Shift { ACCENT } else { INK });
+                cv.icon(
+                    i,
+                    r.cx() - sz / 2,
+                    r.cy() - sz / 2,
+                    if shift && k == Key::Shift {
+                        ACCENT
+                    } else {
+                        INK
+                    },
+                );
             }
             None => {
-                let f = if matches!(k, Key::Char(_)) { s::HEADLINE } else { s::FOOTNOTE };
-                cv.text_centre(f, r.cx(), r.y + 15, label, if down { s::ON_LIGHT } else { INK });
+                let f = if matches!(k, Key::Char(_)) {
+                    s::HEADLINE
+                } else {
+                    s::FOOTNOTE
+                };
+                cv.text_centre(
+                    f,
+                    r.cx(),
+                    r.y + 15,
+                    label,
+                    if down { s::ON_LIGHT } else { INK },
+                );
             }
         }
     }
 }
 
 /// Searching: the field across the top with the query and the count, the two best results, the keyboard.
-pub fn search(cv: &mut Canvas, query: &str, results: &[(Game, Hit)], found: u32, shift: bool, pressed: Option<Key>) {
+pub fn search(
+    cv: &mut Canvas,
+    query: &str,
+    results: &[(Game, Hit)],
+    found: u32,
+    shift: bool,
+    pressed: Option<Key>,
+) {
     s::bottom_backdrop(cv);
     let r = l::SEARCH_TYPING;
     let w = search_glyph_field(cv, r, query, INK, s::BODY);
@@ -477,7 +729,13 @@ pub fn search(cv: &mut Canvas, query: &str, results: &[(Game, Hit)], found: u32,
     cv.icon(&ic::CROSS_12, r.right() - 20, r.y + 6, INK_2);
     cv.text_right(s::FOOTNOTE, r.right() - 26, r.y + 16, n.s(), INK_2);
     if results.is_empty() {
-        cv.text_centre(s::BODY, SCREEN_W / 2, l::RESULTS_TOP + 28, "No game matches", INK_2);
+        cv.text_centre(
+            s::BODY,
+            SCREEN_W / 2,
+            l::RESULTS_TOP + 28,
+            "No game matches",
+            INK_2,
+        );
     }
     result_rows(cv, l::RESULTS_TOP, results, l::RESULT_ROWS as usize);
     keyboard(cv, shift, pressed);
@@ -489,10 +747,64 @@ pub fn results_top(cv: &mut Canvas, bar: &Bar, query: &str, results: &[(Game, Hi
     screens::strip(cv, bar);
     let mut t = Buf::<48>::new();
     let _ = write!(t, "“{query}”");
-    let w = cv.text(s::VALUE, l::EDGE + 4, 38, t.s(), INK);
     let mut n = Buf::<16>::new();
     let _ = write!(n, "{found} found");
+    // the count keeps its room; a long query is cut with an ellipsis before it
+    let nw = s::FOOTNOTE.width(n.s());
+    let w = cv.text_fit(
+        s::VALUE,
+        l::EDGE + 4,
+        38,
+        t.s(),
+        SCREEN_W - 2 * (l::EDGE + 4) - nw - 8,
+        INK,
+    );
     cv.text(s::FOOTNOTE, l::EDGE + 4 + w + 8, 38, n.s(), INK_2);
     let rows = ((SCREEN_H - 48 - 6) / l::ROW_H) as usize;
     result_rows(cv, 48, results, rows);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sets pixel (x, y) of a 32x32 banner icon to palette entry `n`.
+    fn put(t: &mut [u8; 512], x: usize, y: usize, n: u8) {
+        let i = ((y / 8) * 4 + x / 8) * 64 + (y % 8) * 8 + x % 8;
+        t[i / 2] |= if i.is_multiple_of(2) { n } else { n << 4 };
+    }
+
+    fn get(t: &[u8; 512], x: usize, y: usize) -> u8 {
+        let i = ((y / 8) * 4 + x / 8) * 64 + (y % 8) * 8 + x % 8;
+        if i.is_multiple_of(2) {
+            t[i / 2] & 15
+        } else {
+            t[i / 2] >> 4
+        }
+    }
+
+    #[test]
+    fn a_banner_icon_shrinks_into_the_top_left_quarter() {
+        let mut t = [0u8; 512];
+        // a 2x2 block with one opaque pixel keeps it; the block at (30, 30) lands at (15, 15); blocks across a tile edge
+        put(&mut t, 1, 0, 5);
+        put(&mut t, 31, 31, 9);
+        put(&mut t, 16, 16, 3);
+        put(&mut t, 17, 17, 4);
+        let s = art_small(&t);
+        assert_eq!(get(&s, 0, 0), 5);
+        assert_eq!(get(&s, 15, 15), 9);
+        // the first opaque pixel of the block wins
+        assert_eq!(get(&s, 8, 8), 3);
+        // nothing outside the 16x16 corner, nothing where the icon was clear
+        for y in 0..32 {
+            for x in 0..32 {
+                if x >= 16 || y >= 16 {
+                    assert_eq!(get(&s, x, y), 0, "({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(get(&s, 1, 1), 0);
+        assert_eq!(art_small(&[0; 512]), [0; 512]);
+    }
 }

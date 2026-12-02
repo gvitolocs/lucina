@@ -7,7 +7,7 @@ juno-gpu-media	juno-ir3-delay juno-gpu-faults juno-gpu-power juno-gpu-vm juno-ir
 juno-audio-voice	juno-audio juno-audio-ledger juno-audio-wake voice-stream lucina-voice-stream lucina-q6
 juno-net-security	juno-netlink juno-resolv juno-tcpbuf juno-wifi-wake juno-random juno-modem-witness
 juno-input-apps	juno-input juno-fnkeys juno-fnrow juno-touchpad juno-ax juno-events juno-intents juno-files-keys juno-parse-caps lucina-ax lucina-events lucina-intents lucina-i2c-hid lucina-app-office gpui-soft gpui-juno juno-wm-rules lucina-wm-rules juno-gesture lucina-gesture
-fortuna	fortuna-library fortuna-look fortuna-ring fortuna-secretary fortuna-tls fortuna-voice
+fortuna	fortuna-boot fortuna-drive fortuna-library fortuna-look fortuna-ring fortuna-secretary fortuna-tls fortuna-voice
 global-mutations	global-mutations
 models	models
 tla	tla

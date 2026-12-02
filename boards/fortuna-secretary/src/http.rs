@@ -4,9 +4,13 @@
 //! - `Reader` takes the answer as it arrives, in pieces of any size: the status line, the headers it needs
 //!   (Content-Length, Transfer-Encoding: chunked, Retry-After, Connection: close) and the body, with a hard cap
 //!   (`rules::MAX_BODY`). Anything malformed is an error, never a guess.
+//! - `Reader::streaming` takes a body of any length without keeping it: `feed_stream` hands each piece of it to a sink
+//!   as it arrives (a Drive download writes it to the card). Its Content-Length and Content-Range are kept for the
+//!   caller to check (`fortuna_drive::piece`).
 //!
 //! The bearer token goes into the head only; no other function sees it, and the head is never logged.
 
+#![allow(clippy::type_complexity)] // the body sinks are `dyn FnMut` options
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,7 +22,42 @@ const MAX_HEAD: usize = 8 * 1024;
 
 /// A request's head. `token` is the device token (already checked by `rules::token_shape`).
 #[allow(clippy::too_many_arguments)]
-pub fn head(out: &mut Vec<u8>, method: &str, path: &str, host: &str, token: Option<&str>, content_type: Option<&str>, length: Option<u32>, version: &str) {
+pub fn head(
+    out: &mut Vec<u8>,
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    length: Option<u32>,
+    version: &str,
+) {
+    head_with(
+        out,
+        method,
+        path,
+        host,
+        token,
+        content_type,
+        length,
+        version,
+        &[],
+    );
+}
+
+/// `head` with more header lines (`Range` for a download piece). Names and values must hold no CR or LF.
+#[allow(clippy::too_many_arguments)]
+pub fn head_with(
+    out: &mut Vec<u8>,
+    method: &str,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    length: Option<u32>,
+    version: &str,
+    extra: &[(&str, &str)],
+) {
     let mut put = |s: &str| out.extend_from_slice(s.as_bytes());
     put(method);
     put(" ");
@@ -44,6 +83,15 @@ pub fn head(out: &mut Vec<u8>, method: &str, path: &str, host: &str, token: Opti
         put("Content-Length: ");
         let mut digits = [0u8; 10];
         put(dec(n, &mut digits));
+        put("\r\n");
+    }
+    for (k, v) in extra {
+        if k.bytes().chain(v.bytes()).any(|b| b == b'\r' || b == b'\n') {
+            continue;
+        }
+        put(k);
+        put(": ");
+        put(v);
         put("\r\n");
     }
     put("\r\n");
@@ -85,6 +133,8 @@ pub enum HttpError {
     TooLarge,
     /// The connection ended before the answer did.
     Truncated,
+    /// A streamed body's sink refused a piece (the card is full, the piece ran past what was asked for).
+    Refused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,16 +149,29 @@ enum Body {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Chunk {
-    Size { acc: u32, digits: u32 },
+    Size {
+        acc: u32,
+        digits: u32,
+    },
     /// After the size: an extension until the end of the line.
-    Ext { size: u32 },
-    SizeLf { size: u32 },
-    Data { left: u32 },
+    Ext {
+        size: u32,
+    },
+    SizeLf {
+        size: u32,
+    },
+    Data {
+        left: u32,
+    },
     DataCr,
     DataLf,
     /// After the last chunk: trailer lines until an empty one.
-    Trailer { empty: bool },
-    TrailerLf { empty: bool },
+    Trailer {
+        empty: bool,
+    },
+    TrailerLf {
+        empty: bool,
+    },
 }
 
 /// One answer.
@@ -119,7 +182,14 @@ pub struct Response {
     /// The server will close the connection after this answer.
     pub close: bool,
     pub body: Vec<u8>,
+    /// The Content-Length, when the answer had one.
+    pub length: Option<u32>,
+    /// The Content-Range header's value (at most `MAX_RANGE` bytes), when the answer had one.
+    pub content_range: Option<Vec<u8>>,
 }
+
+/// The longest Content-Range value kept: `bytes ` and three 19-digit numbers fit.
+const MAX_RANGE: usize = 72;
 
 /// Reads one answer from pieces of input.
 pub struct Reader {
@@ -130,6 +200,8 @@ pub struct Reader {
     done: bool,
     /// The answer to a HEAD request or a 204/304 has no body whatever the headers say.
     no_body: bool,
+    /// The body goes to `feed_stream`'s sink, not into `Response::body`, and has no cap.
+    stream: bool,
 }
 
 impl Default for Reader {
@@ -164,11 +236,37 @@ fn trim(mut v: &[u8]) -> &[u8] {
 
 impl Reader {
     pub fn new(no_body: bool) -> Reader {
-        Reader { head: Vec::new(), head_done: false, body: Body::None, resp: Response::default(), done: false, no_body }
+        Reader {
+            head: Vec::new(),
+            head_done: false,
+            body: Body::None,
+            resp: Response::default(),
+            done: false,
+            no_body,
+            stream: false,
+        }
+    }
+
+    /// A reader whose body is handed to `feed_stream`'s sink as it arrives, of any length.
+    pub fn streaming() -> Reader {
+        Reader {
+            stream: true,
+            ..Reader::new(false)
+        }
     }
 
     pub fn done(&self) -> bool {
         self.done
+    }
+
+    /// The head has been read: `response` holds the status and the headers.
+    pub fn head_done(&self) -> bool {
+        self.head_done
+    }
+
+    /// The answer so far (its status and headers once `head_done`).
+    pub fn response(&self) -> &Response {
+        &self.resp
     }
 
     /// Takes the answer once `done`.
@@ -190,15 +288,37 @@ impl Reader {
     }
 
     /// Feeds input; returns how much of it belongs to this answer (the rest belongs to the next one).
-    pub fn feed(&mut self, mut input: &[u8]) -> Result<usize, HttpError> {
+    pub fn feed(&mut self, input: &[u8]) -> Result<usize, HttpError> {
+        self.feed_inner(input, None)
+    }
+
+    /// `feed` for a `streaming` reader: each piece of the body goes to `sink` (false refuses it: `Refused`). It returns
+    /// as soon as the head is read, so the caller can judge the head before the body flows; feed the rest again.
+    pub fn feed_stream(
+        &mut self,
+        input: &[u8],
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<usize, HttpError> {
+        self.feed_inner(input, Some(sink))
+    }
+
+    fn feed_inner<'s>(
+        &mut self,
+        mut input: &[u8],
+        mut sink: Option<&mut (dyn FnMut(&[u8]) -> bool + 's)>,
+    ) -> Result<usize, HttpError> {
         let total = input.len();
         while !input.is_empty() && !self.done {
             if !self.head_done {
                 let used = self.feed_head(input)?;
                 input = &input[used..];
+                if self.stream && self.head_done {
+                    // the caller looks at the head before any of the body reaches its sink
+                    break;
+                }
                 continue;
             }
-            let used = self.feed_body(input)?;
+            let used = self.feed_body(input, sink.as_deref_mut())?;
             input = &input[used..];
         }
         Ok(total - input.len())
@@ -229,9 +349,13 @@ impl Reader {
 
     fn parse_head(&mut self) -> Result<bool, HttpError> {
         let head = core::mem::take(&mut self.head);
-        let mut lines = head[..head.len() - 4].split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+        let mut lines = head[..head.len() - 4]
+            .split(|&b| b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
         let status = lines.next().ok_or(HttpError::Malformed)?;
-        if !(status.starts_with(b"HTTP/1.1 ") || status.starts_with(b"HTTP/1.0 ")) || status.len() < 12 {
+        if !(status.starts_with(b"HTTP/1.1 ") || status.starts_with(b"HTTP/1.0 "))
+            || status.len() < 12
+        {
             return Err(HttpError::Malformed);
         }
         let code = parse_u32(&status[9..12]).ok_or(HttpError::Malformed)?;
@@ -242,7 +366,10 @@ impl Reader {
         let mut length: Option<u32> = None;
         let mut chunked = false;
         for line in lines {
-            let colon = line.iter().position(|&b| b == b':').ok_or(HttpError::Malformed)?;
+            let colon = line
+                .iter()
+                .position(|&b| b == b':')
+                .ok_or(HttpError::Malformed)?;
             let name = &line[..colon];
             let value = trim(&line[colon + 1..]);
             if name.eq_ignore_ascii_case(b"content-length") {
@@ -250,19 +377,27 @@ impl Reader {
                 if length.is_some_and(|l| l != n) {
                     return Err(HttpError::Malformed);
                 }
-                if n > rules::MAX_BODY {
+                if n > rules::MAX_BODY && !self.stream {
                     return Err(HttpError::TooLarge);
                 }
                 length = Some(n);
+                self.resp.length = Some(n);
             } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
                 if value.eq_ignore_ascii_case(b"chunked") {
                     chunked = true;
                 } else if !value.eq_ignore_ascii_case(b"identity") {
                     return Err(HttpError::Malformed);
                 }
+            } else if name.eq_ignore_ascii_case(b"content-range") {
+                if value.len() > MAX_RANGE {
+                    return Err(HttpError::Malformed);
+                }
+                self.resp.content_range = Some(value.to_vec());
             } else if name.eq_ignore_ascii_case(b"retry-after") {
                 self.resp.retry_after = parse_u32(value);
-            } else if name.eq_ignore_ascii_case(b"connection") && value.eq_ignore_ascii_case(b"close") {
+            } else if name.eq_ignore_ascii_case(b"connection")
+                && value.eq_ignore_ascii_case(b"close")
+            {
                 self.resp.close = true;
             }
         }
@@ -289,22 +424,41 @@ impl Reader {
         Ok(false)
     }
 
-    fn take(&mut self, remaining: u32, input: &[u8]) -> Result<u32, HttpError> {
+    fn take(
+        &mut self,
+        remaining: u32,
+        input: &[u8],
+        sink: Option<&mut (dyn FnMut(&[u8]) -> bool + '_)>,
+    ) -> Result<u32, HttpError> {
         let avail = input.len().min(u32::MAX as usize) as u32;
+        if self.stream {
+            // nothing is held: the cap is the sink's business
+            let n = rules::body_take(remaining, avail, 0, u32::MAX).ok_or(HttpError::TooLarge)?;
+            let sink = sink.ok_or(HttpError::Refused)?;
+            if n > 0 && !sink(&input[..n as usize]) {
+                return Err(HttpError::Refused);
+            }
+            return Ok(n);
+        }
         let held = self.resp.body.len() as u32;
-        let n = rules::body_take(remaining, avail, held, rules::MAX_BODY).ok_or(HttpError::TooLarge)?;
+        let n =
+            rules::body_take(remaining, avail, held, rules::MAX_BODY).ok_or(HttpError::TooLarge)?;
         self.resp.body.extend_from_slice(&input[..n as usize]);
         Ok(n)
     }
 
-    fn feed_body(&mut self, input: &[u8]) -> Result<usize, HttpError> {
+    fn feed_body(
+        &mut self,
+        input: &[u8],
+        sink: Option<&mut (dyn FnMut(&[u8]) -> bool + '_)>,
+    ) -> Result<usize, HttpError> {
         match self.body {
             Body::None => {
                 self.done = true;
                 Ok(0)
             }
             Body::Length(left) => {
-                let n = self.take(left, input)?;
+                let n = self.take(left, input, sink)?;
                 self.body = Body::Length(left - n);
                 if left == n {
                     self.done = true;
@@ -312,20 +466,28 @@ impl Reader {
                 Ok(n as usize)
             }
             Body::ToClose => {
-                let n = self.take(u32::MAX, input)?;
+                let n = self.take(u32::MAX, input, sink)?;
                 Ok(n as usize)
             }
-            Body::Chunked(c) => self.feed_chunk(c, input),
+            Body::Chunked(c) => self.feed_chunk(c, input, sink),
         }
     }
 
-    fn feed_chunk(&mut self, c: Chunk, input: &[u8]) -> Result<usize, HttpError> {
+    fn feed_chunk(
+        &mut self,
+        c: Chunk,
+        input: &[u8],
+        sink: Option<&mut (dyn FnMut(&[u8]) -> bool + '_)>,
+    ) -> Result<usize, HttpError> {
         let b = input[0];
         let next = match c {
             Chunk::Size { acc, digits } => {
                 let v = rules::hex_value(b);
                 if v < 16 {
-                    Chunk::Size { acc: rules::push_hex(acc, v).ok_or(HttpError::TooLarge)?, digits: digits + 1 }
+                    Chunk::Size {
+                        acc: rules::push_hex(acc, v).ok_or(HttpError::TooLarge)?,
+                        digits: digits + 1,
+                    }
                 } else if digits == 0 {
                     return Err(HttpError::Malformed);
                 } else if b == b';' || b == b' ' || b == b'\t' {
@@ -356,8 +518,12 @@ impl Reader {
                 }
             }
             Chunk::Data { left } => {
-                let n = self.take(left, input)?;
-                self.body = Body::Chunked(if n == left { Chunk::DataCr } else { Chunk::Data { left: left - n } });
+                let n = self.take(left, input, sink)?;
+                self.body = Body::Chunked(if n == left {
+                    Chunk::DataCr
+                } else {
+                    Chunk::Data { left: left - n }
+                });
                 return Ok(n as usize);
             }
             Chunk::DataCr => {
@@ -439,15 +605,45 @@ mod tests {
 
     #[test]
     fn bad_and_huge_answers_are_refused() {
-        assert_eq!(read_all(&[b"HTTP/2 200\r\n\r\n"]).unwrap_err(), HttpError::Malformed);
-        assert_eq!(read_all(&[b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n"]).unwrap_err(), HttpError::TooLarge);
-        assert_eq!(read_all(&[b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"]).unwrap_err(), HttpError::Malformed);
-        assert_eq!(read_all(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFF\r\n"]).unwrap_err(), HttpError::TooLarge);
-        assert_eq!(read_all(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"]).unwrap_err(), HttpError::Malformed);
-        assert_eq!(read_all(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n"]).unwrap_err(), HttpError::Malformed);
-        assert_eq!(read_all(&[b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"]).unwrap_err(), HttpError::Truncated);
+        assert_eq!(
+            read_all(&[b"HTTP/2 200\r\n\r\n"]).unwrap_err(),
+            HttpError::Malformed
+        );
+        assert_eq!(
+            read_all(&[b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n"]).unwrap_err(),
+            HttpError::TooLarge
+        );
+        assert_eq!(
+            read_all(&[b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"])
+                .unwrap_err(),
+            HttpError::Malformed
+        );
+        assert_eq!(
+            read_all(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFF\r\n"])
+                .unwrap_err(),
+            HttpError::TooLarge
+        );
+        assert_eq!(
+            read_all(&[b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"])
+                .unwrap_err(),
+            HttpError::Malformed
+        );
+        assert_eq!(
+            read_all(&[
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n"
+            ])
+            .unwrap_err(),
+            HttpError::Malformed
+        );
+        assert_eq!(
+            read_all(&[b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"]).unwrap_err(),
+            HttpError::Truncated
+        );
         let big = vec![b'a'; 9000];
-        assert_eq!(read_all(&[b"HTTP/1.1 200 OK\r\nX: ", &big]).unwrap_err(), HttpError::TooLarge);
+        assert_eq!(
+            read_all(&[b"HTTP/1.1 200 OK\r\nX: ", &big]).unwrap_err(),
+            HttpError::TooLarge
+        );
     }
 
     #[test]
@@ -455,22 +651,123 @@ mod tests {
         let (r, _) = read_all(&[b"HTTP/1.0 200 OK\r\n\r\nhello"]).unwrap();
         assert_eq!(r.body, b"hello");
         assert!(r.close);
-        let (r, used) = read_all(&[b"HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\nabcd"]).unwrap();
+        let (r, used) =
+            read_all(&[b"HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\nabcd"]).unwrap();
         assert!(r.body.is_empty());
         assert_eq!(used, 46);
-        let (r, _) = read_all(&[b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"]).unwrap();
+        let (r, _) = read_all(&[
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        ])
+        .unwrap();
         assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+    }
+
+    fn stream_all(pieces: &[&[u8]], cap: usize) -> Result<(Response, Vec<u8>), HttpError> {
+        let mut r = Reader::streaming();
+        let mut got = Vec::new();
+        for p in pieces {
+            let mut sink = |b: &[u8]| {
+                if got.len() + b.len() > cap {
+                    return false;
+                }
+                got.extend_from_slice(b);
+                true
+            };
+            let mut at = 0;
+            while at < p.len() && !r.done() {
+                at += r.feed_stream(&p[at..], &mut sink)?;
+            }
+            if r.done() {
+                break;
+            }
+        }
+        if !r.done() {
+            r.end()?;
+        }
+        Ok((r.finish(), got))
+    }
+
+    #[test]
+    fn a_streamed_body_goes_to_the_sink_in_every_split_and_is_never_held() {
+        let a = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 10\r\n\r\n0123456789NEXT";
+        for cut in 0..a.len() {
+            let (r, got) = stream_all(&[&a[..cut], &a[cut..]], 1 << 20).unwrap();
+            assert_eq!(
+                (r.status, r.length, r.content_range.as_deref()),
+                (206, Some(10), Some(&b"bytes 10-19/100"[..])),
+                "cut {cut}"
+            );
+            assert_eq!(got, b"0123456789");
+            assert!(r.body.is_empty());
+        }
+        // chunked, byte by byte
+        let c = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let pieces: Vec<&[u8]> = c.chunks(1).collect();
+        let (_, got) = stream_all(&pieces, 1 << 20).unwrap();
+        assert_eq!(got, b"abcde");
+    }
+
+    #[test]
+    fn a_streamed_body_has_no_cap_but_its_sink_may_refuse() {
+        // 3 GB announced: a buffering reader refuses it, a streaming one takes what comes
+        let h = b"HTTP/1.1 200 OK\r\nContent-Length: 3000000000\r\n\r\n";
+        assert_eq!(read_all(&[h]).unwrap_err(), HttpError::TooLarge);
+        let mut r = Reader::streaming();
+        let mut n = 0usize;
+        let mut sink = |b: &[u8]| {
+            n += b.len();
+            true
+        };
+        assert_eq!(r.feed_stream(h, &mut sink).unwrap(), h.len());
+        assert!(r.head_done() && r.response().length == Some(3_000_000_000));
+        let block = vec![7u8; 600 * 1024];
+        assert_eq!(r.feed_stream(&block, &mut sink).unwrap(), block.len());
+        assert!(!r.done());
+        assert_eq!(r.end().unwrap_err(), HttpError::Truncated);
+        assert_eq!(n, block.len());
+        // the sink says no
+        let a = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n12345678";
+        assert_eq!(stream_all(&[a], 4).unwrap_err(), HttpError::Refused);
+        // an absurd Content-Range is refused, not kept
+        let mut long = Vec::from(&b"HTTP/1.1 206 X\r\nContent-Range: bytes "[..]);
+        long.extend_from_slice(&[b'1'; 80]);
+        long.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(stream_all(&[&long], 10).unwrap_err(), HttpError::Malformed);
     }
 
     #[test]
     fn heads() {
         let mut v = Vec::new();
-        head(&mut v, "POST", "/v1/chat", "getsecretary.tech", Some("sec_x"), Some("application/json"), Some(12), "1.54");
+        head(
+            &mut v,
+            "POST",
+            "/v1/chat",
+            "getsecretary.tech",
+            Some("sec_x"),
+            Some("application/json"),
+            Some(12),
+            "1.54",
+        );
         let s = core::str::from_utf8(&v).unwrap();
         assert!(s.starts_with("POST /v1/chat HTTP/1.1\r\nHost: getsecretary.tech\r\n"));
         assert!(s.contains("Authorization: Bearer sec_x\r\n"));
         assert!(s.contains("Content-Length: 12\r\n"));
         assert!(s.ends_with("\r\n\r\n"));
+        let mut v = Vec::new();
+        head_with(
+            &mut v,
+            "GET",
+            "/x",
+            "h",
+            None,
+            None,
+            None,
+            "1",
+            &[("Range", "bytes=0-9"), ("X-Bad", "a\r\nInjected: 1")],
+        );
+        let s = core::str::from_utf8(&v).unwrap();
+        assert!(s.contains("\r\nRange: bytes=0-9\r\n\r\n"));
+        assert!(!s.contains("Injected"));
         let mut e = String::new();
         escape("a b/ü?", &mut e);
         assert_eq!(e, "a%20b%2F%C3%BC%3F");

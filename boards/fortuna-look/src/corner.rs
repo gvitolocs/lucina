@@ -13,6 +13,16 @@ const fn offset(r: usize) -> usize {
 }
 
 const LEN: usize = offset(MAX_RADIUS as usize + 1);
+/// `offset` for every radius, built at compile time: the formula divides, and the ARM9 has no divide instruction.
+static OFFSETS: [u16; MAX_RADIUS as usize + 1] = {
+    let mut t = [0u16; MAX_RADIUS as usize + 1];
+    let mut r = 1;
+    while r <= MAX_RADIUS as usize {
+        t[r] = offset(r) as u16;
+        r += 1;
+    }
+    t
+};
 
 /// The coverage of pixel (x, y) of a radius-`r` corner: 16 sub-pixels at (8x + 2i + 1, 8y + 2j + 1) in 1/8 px,
 /// inside the circle of radius 8r centred at (8r, 8r).
@@ -63,7 +73,7 @@ pub fn at(r: u16, x: u16, y: u16) -> u8 {
     if x >= r || y >= r {
         return FULL;
     }
-    TABLE[offset(r) + y * r + x]
+    TABLE[OFFSETS[r] as usize + y * r + x]
 }
 
 #[cfg(test)]
@@ -75,7 +85,11 @@ mod tests {
         for r in 1..=MAX_RADIUS {
             for y in 0..r {
                 for x in 0..r {
-                    assert_eq!(at(r, x, y), sample(r as i32, x as i32, y as i32), "r{r} ({x},{y})");
+                    assert_eq!(
+                        at(r, x, y),
+                        sample(r as i32, x as i32, y as i32),
+                        "r{r} ({x},{y})"
+                    );
                 }
             }
             assert_eq!(at(r, r, 0), FULL);

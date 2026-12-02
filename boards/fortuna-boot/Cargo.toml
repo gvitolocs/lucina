@@ -1,0 +1,10 @@
+[package]
+name = "fortuna-boot"
+version = "0.1.0"
+edition = "2021"
+description = "Fortuna's start as a tree of loaders in stages: what each stage needs, who runs next (dependencies, idleness, priority bumps), and a time budget per shell-loop turn. no_std, no I/O, no allocation."
+
+[dependencies]
+
+[dev-dependencies]
+fortuna-look = { path = "../../boards/fortuna-look" }

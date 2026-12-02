@@ -2,13 +2,16 @@
 // to, how a cover is fitted into its box, and the rectangle rules the compositor's dirty set rests on (clipping to the
 // screen, when two rectangles share a pixel, a rectangle holding two others). Verus checks this very file: `//@` lines
 // hold the proof, see scripts/verify-shipped.sh (D-011); verification/fortuna-look/mutants.sh plants bugs that Verus
-// must refuse. layout.rs and compose.rs call these functions and keep no copy of the rules.
+// must refuse. layout.rs, compose.rs, canvas.rs (`round255`) and the kernel's shell.rs (`bucket`, `EDGES`) call these
+// functions and keep no copy of the rules.
 //
 // Rectangles are (x, y, w, h) in pixels; a rectangle holds the pixels x <= px < x + w, y <= py < y + h, so one with
 // w <= 0 or h <= 0 holds none.
 //
 // Not proved: that `Dirty::add` keeps its rectangles disjoint (the loop over the array; compose.rs's pixel-exact
-// composed == painted test covers it), the centring of a fitted cover (layout.rs, unit tests).
+// composed == painted test covers it), the centring of a fitted cover (layout.rs, unit tests), and that every numerator
+// canvas.rs passes to `round255` is at most `MAX_BLEND` (`mix8` and `blend555` meet it through `Rgba`'s `u8` fields;
+// nothing checks it in the compiled code).
 
 /// A rectangle: x, y, w, h.
 pub type Rect4 = (i32, i32, i32, i32);
@@ -89,7 +92,12 @@ pub fn clip(r: Rect4, sw: i32, sh: i32) -> Rect4 //@ret
     let y0 = if r.1 > 0 { r.1 } else { 0 };
     let x1 = if r.0 + r.2 < sw { r.0 + r.2 } else { sw };
     let y1 = if r.1 + r.3 < sh { r.1 + r.3 } else { sh };
-    (x0, y0, if x1 > x0 { x1 - x0 } else { 0 }, if y1 > y0 { y1 - y0 } else { 0 })
+    (
+        x0,
+        y0,
+        if x1 > x0 { x1 - x0 } else { 0 },
+        if y1 > y0 { y1 - y0 } else { 0 },
+    )
 }
 
 /// Whether `a` and `b` share a pixel; ones that only touch do not.
@@ -121,7 +129,83 @@ pub fn union(a: Rect4, b: Rect4) -> Rect4 //@ret
 {
     let x0 = if a.0 < b.0 { a.0 } else { b.0 };
     let y0 = if a.1 < b.1 { a.1 } else { b.1 };
-    let x1 = if a.0 + a.2 > b.0 + b.2 { a.0 + a.2 } else { b.0 + b.2 };
-    let y1 = if a.1 + a.3 > b.1 + b.3 { a.1 + a.3 } else { b.1 + b.3 };
+    let x1 = if a.0 + a.2 > b.0 + b.2 {
+        a.0 + a.2
+    } else {
+        b.0 + b.2
+    };
+    let y1 = if a.1 + a.3 > b.1 + b.3 {
+        a.1 + a.3
+    } else {
+        b.1 + b.3
+    };
     (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The largest numerator `round255` takes: 255 * 255, a full-strength channel at full alpha.
+pub const MAX_BLEND: u32 = 65025;
+
+/// `(x + 127) / 255` without a division (the ARM9 has none; a divide by 255 is a library call): `x / 255` rounded to the
+/// nearest whole number, 0 to 255 for `x <= MAX_BLEND`, as the blend of two 8-bit channels needs.
+pub const fn round255(x: u32) -> u32 //@ret
+//@ requires x <= MAX_BLEND,
+//@ ensures ret == (x + 127) / 255, ret <= 255,
+{
+    let t = x + 128;
+    //@ // one bit_vector query over the 65026 numerators: the shift form is the division, and the sum below cannot overflow
+    //@ assert((t >> 8u32) <= 255u32 && (((t + (t >> 8u32)) as u32) >> 8u32) == ((x + 127u32) as u32) / 255u32) by (bit_vector) requires x <= 65025u32, t == x + 128u32;
+    (t + (t >> 8)) >> 8
+}
+
+/// Upper edges of the redraw-time histogram, in microseconds: bucket `k` holds the times below `edge(k)` and at or
+/// above `edge(k - 1)`; the last bucket (`EDGES`) holds everything from the top edge up.
+pub const EDGES: usize = 10;
+
+//@ // The edges, in microseconds: edge(0) is 0.5 ms, each next one twice the one before, edge(EDGES - 1) is 256 ms.
+//@ pub open spec fn edge(k: int) -> int {
+//@     if k <= 0 { 500 } else if k == 1 { 1000 } else if k == 2 { 2000 } else if k == 3 { 4000 } else if k == 4 { 8000 }
+//@     else if k == 5 { 16000 } else if k == 6 { 32000 } else if k == 7 { 64000 } else if k == 8 { 128000 } else { 256000 }
+//@ }
+//@
+//@ // "0 below 0.5 ms, then one bucket a doubling up to 256 ms": the table above is that.
+//@ pub proof fn lemma_edges_double()
+//@     ensures edge(0) == 500, edge(EDGES - 1) == 256000,
+//@         forall|k: int| 1 <= k < EDGES ==> #[trigger] edge(k) == 2 * edge(k - 1),
+//@ {
+//@     assert forall|k: int| 1 <= k < EDGES implies #[trigger] edge(k) == 2 * edge(k - 1) by {
+//@         assert(k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7 || k == 8 || k == 9);
+//@     }
+//@ }
+
+/// The histogram bucket of a redraw that took `us` microseconds: 0 below 0.5 ms, then one bucket a doubling up to
+/// 256 ms, and the last bucket (10) from there.
+pub fn bucket(us: u32) -> usize //@ret
+//@ ensures
+//@     ret <= EDGES,
+//@     ret < EDGES ==> (us as int) < edge(ret as int),
+//@     ret > 0 ==> edge(ret as int - 1) <= us as int,
+{
+    if us < 500 {
+        0
+    } else if us < 1000 {
+        1
+    } else if us < 2000 {
+        2
+    } else if us < 4000 {
+        3
+    } else if us < 8000 {
+        4
+    } else if us < 16000 {
+        5
+    } else if us < 32000 {
+        6
+    } else if us < 64000 {
+        7
+    } else if us < 128000 {
+        8
+    } else if us < 256000 {
+        9
+    } else {
+        10
+    }
 }

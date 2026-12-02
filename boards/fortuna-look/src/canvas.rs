@@ -11,6 +11,7 @@
 use crate::compose::{List, Op};
 use crate::corner;
 use crate::icons::Icon;
+use crate::rules::round255;
 use crate::text::Font;
 
 /// An 8-bit colour with alpha.
@@ -28,7 +29,12 @@ impl Rgba {
     }
     /// Opaque, from `0xRRGGBB`.
     pub const fn hex(v: u32) -> Rgba {
-        Rgba { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8, a: 255 }
+        Rgba {
+            r: (v >> 16) as u8,
+            g: (v >> 8) as u8,
+            b: v as u8,
+            a: 255,
+        }
     }
     /// The same colour at alpha `a`.
     pub const fn alpha(self, a: u8) -> Rgba {
@@ -36,22 +42,38 @@ impl Rgba {
     }
     /// A DS colour, widened (`(c << 3) | (c >> 2)` per channel).
     pub const fn from555(c: u16) -> Rgba {
-        Rgba { r: widen(c), g: widen(c >> 5), b: widen(c >> 10), a: 255 }
+        Rgba {
+            r: widen(c),
+            g: widen(c >> 5),
+            b: widen(c >> 10),
+            a: 255,
+        }
     }
     /// `self` over the opaque `under`.
     pub const fn over(self, under: Rgba) -> Rgba {
         let a = self.a as u32;
-        Rgba { r: mix8(self.r, under.r, a), g: mix8(self.g, under.g, a), b: mix8(self.b, under.b, a), a: 255 }
+        Rgba {
+            r: mix8(self.r, under.r, a),
+            g: mix8(self.g, under.g, a),
+            b: mix8(self.b, under.b, a),
+            a: 255,
+        }
     }
 }
 
 const fn mix8(f: u8, b: u8, a: u32) -> u8 {
-    ((f as u32 * a + b as u32 * (255 - a) + 127) / 255) as u8
+    round255(f as u32 * a + b as u32 * (255 - a)) as u8
 }
 
 const fn q5(v: u8, t: i32) -> u16 {
     let v = v as i32 + t;
-    let v = if v < 0 { 0 } else if v > 255 { 255 } else { v };
+    let v = if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    };
     (v as u16) >> 3
 }
 
@@ -63,10 +85,249 @@ const fn widen(v: u16) -> u8 {
 /// 4x4 Bayer thresholds, 0..15 (the same matrix as lucina-glass).
 const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
+/// The thresholds `to555` adds, per Bayer cell: -4..+3.
+const BAYER_T: [[i32; 4]; 4] = {
+    let mut t = [[0i32; 4]; 4];
+    let mut y = 0;
+    while y < 4 {
+        let mut x = 0;
+        while x < 4 {
+            t[y][x] = BAYER[y][x] as i32 / 2 - 4;
+            x += 1;
+        }
+        y += 1;
+    }
+    t
+};
+
 /// An 8-bit colour to a DS pixel at (x, y): the Bayer threshold (-4..+3) added, then the top five bits.
 pub const fn to555(c: Rgba, x: i32, y: i32) -> u16 {
-    let t = BAYER[(y & 3) as usize][(x & 3) as usize] as i32 / 2 - 4;
+    let t = BAYER_T[(y & 3) as usize][(x & 3) as usize];
     0x8000 | q5(c.r, t) | (q5(c.g, t) << 5) | (q5(c.b, t) << 10)
+}
+
+/// One coverage level of a text or icon run, worked out once for the run: the colour's alpha at that coverage and the
+/// products the blend needs, so a pixel costs a read, a widen, a multiply per channel and the dither.
+#[derive(Clone, Copy)]
+struct Lvl {
+    /// Coverage 0: nothing is drawn.
+    skip: bool,
+    /// The colour at full strength (alpha 255): written as it is.
+    opaque: bool,
+    /// 255 - alpha.
+    inv: u32,
+    /// The colour's channels times alpha.
+    fr: u32,
+    fg: u32,
+    fb: u32,
+}
+
+/// The 16 levels of a run in colour `c`, indexed by the 4-bit coverage of the glyph or icon data. Level `k` draws as
+/// `paint` does with coverage `k * 16 / 15` (that is `k`, and 16 for 15).
+fn levels(c: Rgba) -> [Lvl; 16] {
+    let mut lv = [lvl(c, 0); 16];
+    lv[0].skip = true;
+    let mut k = 1;
+    while k < 16 {
+        let cov = if k == 15 { 16 } else { k as u32 };
+        lv[k] = lvl(c, c.a as u32 * cov / 16);
+        k += 1;
+    }
+    lv
+}
+
+/// The level of colour `c` drawn at alpha `a` (0..=255).
+fn lvl(c: Rgba, a: u32) -> Lvl {
+    Lvl {
+        skip: false,
+        opaque: a >= 255,
+        inv: 255 - a.min(255),
+        fr: c.r as u32 * a,
+        fg: c.g as u32 * a,
+        fb: c.b as u32 * a,
+    }
+}
+
+/// `c` blended into the DS pixel `p` at level `l`, dithered with threshold `t`; exactly what `paint` does.
+#[inline(always)]
+fn blend555(p: u16, c: Rgba, l: &Lvl, t: i32) -> u16 {
+    if l.opaque {
+        return 0x8000 | q5(c.r, t) | (q5(c.g, t) << 5) | (q5(c.b, t) << 10);
+    }
+    let r = round255(l.fr + widen(p) as u32 * l.inv) as u8;
+    let g = round255(l.fg + widen(p >> 5) as u32 * l.inv) as u8;
+    let b = round255(l.fb + widen(p >> 10) as u32 * l.inv) as u8;
+    0x8000 | q5(r, t) | (q5(g, t) << 5) | (q5(b, t) << 10)
+}
+
+/// Spans smaller than this (pixels) use the four-lane memo: building a `Lut` would cost more than it saves.
+const LUT_MIN: i32 = 600;
+
+/// A translucent colour blended into every possible DS pixel, for each of the eight dither thresholds (-4..+3): an
+/// output channel depends only on the same input channel's 5 bits and the threshold, so a pixel is three lookups.
+/// Indexed `[threshold + 4][channel][input 5 bits]`; the entries are already shifted into place in the DS pixel.
+struct Lut([[[u16; 32]; 3]; 8]);
+
+impl Lut {
+    #[inline(always)]
+    fn new(c: Rgba) -> Lut {
+        // built in place: a second 1.5 KB table to copy from would double the stack the DSi's drawing needs
+        let mut l = Lut([[[0u16; 32]; 3]; 8]);
+        let t = &mut l.0;
+        let a = c.a as u32;
+        let f = [c.r, c.g, c.b];
+        for (ch, &fc) in f.iter().enumerate() {
+            for i in 0..32u16 {
+                let v = mix8(fc, widen(i), a);
+                for (k, row) in t.iter_mut().enumerate() {
+                    row[ch][i as usize] =
+                        q5(v, k as i32 - 4) << (5 * ch) | if ch == 0 { 0x8000 } else { 0 };
+                }
+            }
+        }
+        l
+    }
+}
+
+/// One DS pixel through the tables of its dither lane (bit 15 comes with the red entry).
+#[inline(always)]
+fn lut_px(p: u32, t: &[[u16; 32]; 3]) -> u32 {
+    (t[0][(p & 31) as usize] | t[1][((p >> 5) & 31) as usize] | t[2][((p >> 10) & 31) as usize])
+        as u32
+}
+
+/// `c` blended into a row of pixels with `lut`; `x0` is the screen x of the first pixel and `bt` the row's thresholds.
+/// The aligned middle goes two pixels a read and a write, four a turn, so the lane tables stay in registers.
+#[inline]
+fn span_lut(line: &mut [u16], x0: i32, bt: &[i32; 4], lut: &Lut) {
+    let lane = |k: usize| &lut.0[(bt[k & 3] + 4) as usize & 7];
+    // SAFETY: u16 to u32 has no invalid bit patterns; `align_to_mut` guarantees the middle's alignment.
+    let (head, mid, tail) = unsafe { line.align_to_mut::<u32>() };
+    let ph = x0 as usize;
+    for (k, p) in head.iter_mut().enumerate() {
+        *p = lut_px(*p as u32, lane(ph + k)) as u16;
+    }
+    let mph = ph + head.len();
+    let (t0, t1, t2, t3) = (lane(mph), lane(mph + 1), lane(mph + 2), lane(mph + 3));
+    // two pixels as one word: the first pixel in the low half on a little-endian CPU
+    #[cfg(target_endian = "little")]
+    let two = |w: u32, a: &[[u16; 32]; 3], b: &[[u16; 32]; 3]| {
+        lut_px(w & 0xffff, a) | (lut_px(w >> 16, b) << 16)
+    };
+    #[cfg(target_endian = "big")]
+    let two = |w: u32, a: &[[u16; 32]; 3], b: &[[u16; 32]; 3]| {
+        (lut_px(w >> 16, a) << 16) | lut_px(w & 0xffff, b)
+    };
+    let mut m = &mut *mid;
+    while let [a, b, rest @ ..] = m {
+        *a = two(*a, t0, t1);
+        *b = two(*b, t2, t3);
+        m = rest;
+    }
+    if let [a] = m {
+        *a = two(*a, t0, t1);
+    }
+    let tph = mph + 2 * mid.len();
+    for (k, p) in tail.iter_mut().enumerate() {
+        *p = lut_px(*p as u32, lane(tph + k)) as u16;
+    }
+}
+
+/// A run of pixels `line` of row `y`, the first at screen x `x`, each drawn in `c` at the level `lv[cov(k)]`.
+#[inline(always)]
+fn paint_row(
+    line: &mut [u16],
+    x: i32,
+    y: i32,
+    c: Rgba,
+    lv: &[Lvl; 16],
+    mut cov: impl FnMut(usize) -> usize,
+) {
+    let bt = &BAYER_T[(y & 3) as usize];
+    let x = x as usize;
+    #[cfg(feature = "sample")]
+    let (mut n, mut blended) = (0u64, 0u64);
+    for (k, p) in line.iter_mut().enumerate() {
+        let l = &lv[cov(k) & 15];
+        if l.skip {
+            continue;
+        }
+        *p = blend555(*p, c, l, bt[(x + k) & 3]);
+        #[cfg(feature = "sample")]
+        {
+            n += 1;
+            blended += !l.opaque as u64;
+        }
+    }
+    #[cfg(feature = "sample")]
+    crate::cost::pixels(n, blended);
+}
+
+/// A rounded rectangle's coverage, with the radius clamped once.
+#[derive(Clone, Copy)]
+struct Rr {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+}
+
+impl Rr {
+    fn new(x: i32, y: i32, w: i32, h: i32, r: i32) -> Rr {
+        Rr {
+            x,
+            y,
+            w,
+            h,
+            r: Canvas::radius(w, h, r),
+        }
+    }
+    /// Coverage (0..=16) of pixel (px, py).
+    #[inline]
+    fn cov(&self, px: i32, py: i32) -> u32 {
+        let (x, y, w, h, r) = (self.x, self.y, self.w, self.h, self.r);
+        if w <= 0 || h <= 0 || px < x || py < y || px >= x + w || py >= y + h {
+            return 0;
+        }
+        let dx = (px - x).min(x + w - 1 - px);
+        let dy = (py - y).min(y + h - 1 - py);
+        if dx < r && dy < r {
+            corner::at(r as u16, dx as u16, dy as u16) as u32
+        } else {
+            corner::FULL as u32
+        }
+    }
+}
+
+impl Rr {
+    /// Row `py`: the pixels with any coverage `[lo, hi)`, and those with full coverage `[flo, fhi)` (empty when
+    /// `flo >= fhi`). Corner coverage grows towards the middle, so a binary search finds where. None: nothing there.
+    fn row_bounds(&self, py: i32) -> Option<(i32, i32, i32, i32)> {
+        let (x, y, w, h, r) = (self.x, self.y, self.w, self.h, self.r);
+        if w <= 0 || h <= 0 || py < y || py >= y + h {
+            return None;
+        }
+        let dy = (py - y).min(y + h - 1 - py);
+        if dy >= r {
+            return Some((x, x + w, x, x + w));
+        }
+        // first dx in 0..r whose coverage is at least `min` (r when none: the flat part follows)
+        let first = |min: u8| {
+            let (mut lo, mut hi) = (0, r);
+            while lo < hi {
+                let m = (lo + hi) / 2;
+                if corner::at(r as u16, m as u16, dy as u16) >= min {
+                    hi = m;
+                } else {
+                    lo = m + 1;
+                }
+            }
+            lo
+        };
+        let (z, f) = (first(1), first(corner::FULL));
+        Some((x + z, x + w - z, x + f, x + w - f))
+    }
 }
 
 /// A square root for the ring's anti-aliasing (core has none for f32): bit-trick seed, three Newton steps.
@@ -94,7 +355,11 @@ fn turn(dx: f32, dy: f32) -> f32 {
         let az = if z < 0.0 { -z } else { z };
         z * (PI / 4.0) + 0.273 * z * (1.0 - az)
     };
-    let mut a = if ax >= ay { atan(ay / ax) } else { PI / 2.0 - atan(ax / ay) };
+    let mut a = if ax >= ay {
+        atan(ay / ax)
+    } else {
+        PI / 2.0 - atan(ax / ay)
+    };
     if x < 0.0 {
         a = PI - a;
     }
@@ -115,6 +380,8 @@ pub struct Rec {
     pub len: u8,
     /// Where the run's ink can be: x, y, w, h.
     pub rect: (i32, i32, i32, i32),
+    /// How many panels had been drawn when the run was (the later ones cover it, they do not hold it).
+    pub panels: u8,
 }
 
 impl Rec {
@@ -142,11 +409,23 @@ pub struct Audit {
     pub n_labels: usize,
     /// Controls drawn (buttons, fields, segments, focus rings): none may be on the top screen, which takes no touch.
     pub controls: u32,
+    /// Panels drawn (x, y, w, h): a text run that touches a panel must lie wholly inside it (the containment check).
+    pub panels: [(i32, i32, i32, i32); 48],
+    pub n_panels: usize,
 }
 
 impl Default for Audit {
     fn default() -> Self {
-        Audit { recs: [Rec::default(); 256], n: 0, splits: 0, labels: [(0, 0, 0, 0); 4], n_labels: 0, controls: 0 }
+        Audit {
+            recs: [Rec::default(); 256],
+            n: 0,
+            splits: 0,
+            labels: [(0, 0, 0, 0); 4],
+            n_labels: 0,
+            controls: 0,
+            panels: [(0, 0, 0, 0); 48],
+            n_panels: 0,
+        }
     }
 }
 
@@ -154,8 +433,8 @@ impl Default for Audit {
 fn luminance(c: Rgba) -> u32 {
     // the sRGB decode of i*8 (i = 0..=32, the last clamped to 255), x 10000
     const LIN: [u32; 33] = [
-        0, 24, 52, 91, 144, 212, 296, 395, 513, 648, 802, 976, 1170, 1384, 1620, 1878, 2159, 2462, 2789, 3140, 3515,
-        3916, 4342, 4793, 5271, 5776, 6308, 6867, 7454, 8070, 8714, 9387, 10000,
+        0, 24, 52, 91, 144, 212, 296, 395, 513, 648, 802, 976, 1170, 1384, 1620, 1878, 2159, 2462,
+        2789, 3140, 3515, 3916, 4342, 4793, 5271, 5776, 6308, 6867, 7454, 8070, 8714, 9387, 10000,
     ];
     let lin = |v: u8| {
         let i = v as u32 / 8;
@@ -192,7 +471,16 @@ pub struct Canvas<'a> {
 impl<'a> Canvas<'a> {
     pub fn new(px: &'a mut [u16], w: i32, h: i32, stride: i32) -> Self {
         assert!(px.len() >= (stride * (h - 1) + w) as usize);
-        Canvas { px, w, h, stride, audit: None, clip: (0, 0, w, h), rec: None, overlay: 0 }
+        Canvas {
+            px,
+            w,
+            h,
+            stride,
+            audit: None,
+            clip: (0, 0, w, h),
+            rec: None,
+            overlay: 0,
+        }
     }
 
     fn x0(&self) -> i32 {
@@ -255,8 +543,14 @@ impl<'a> Canvas<'a> {
         }
         // only the icon pixels inside the clip (a partial redraw clips to a few small rectangles)
         let sc = scale.max(1);
-        let (px0, px1) = (((self.x0() - x) / sc).max(0), ((self.x1() - x + sc - 1) / sc).min(32));
-        let (py0, py1) = (((self.y0() - y) / sc).max(0), ((self.y1() - y + sc - 1) / sc).min(32));
+        let (px0, px1) = (
+            ((self.x0() - x) / sc).max(0),
+            ((self.x1() - x + sc - 1) / sc).min(32),
+        );
+        let (py0, py1) = (
+            ((self.y0() - y) / sc).max(0),
+            ((self.y1() - y + sc - 1) / sc).min(32),
+        );
         for py in py0..py1 {
             for px in px0..px1 {
                 let tile = (py / 8) * 4 + px / 8;
@@ -268,9 +562,18 @@ impl<'a> Canvas<'a> {
                 }
                 let c = Rgba::from555(palette[n as usize]);
                 // opaque: one dithered value a pixel, no blend (fill would work out four per call)
-                for dy in 0..sc {
-                    for dx in 0..sc {
-                        self.paint(x + px * sc + dx, y + py * sc + dy, c, 16);
+                let (bx, by) = (x + px * sc, y + py * sc);
+                let (bx0, bx1) = (bx.max(self.x0()), (bx + sc).min(self.x1()));
+                let (by0, by1) = (by.max(self.y0()), (by + sc).min(self.y1()));
+                if bx0 >= bx1 || by0 >= by1 {
+                    continue;
+                }
+                #[cfg(feature = "sample")]
+                crate::cost::pixels(((bx1 - bx0) * (by1 - by0)) as u64, 0);
+                for yy in by0..by1 {
+                    let row = (yy * self.stride) as usize;
+                    for xx in bx0..bx1 {
+                        self.px[row + xx as usize] = to555(c, xx, yy);
                     }
                 }
             }
@@ -324,37 +627,90 @@ impl<'a> Canvas<'a> {
         }
         if let Some(i) = self.idx(x, y) {
             let a = c.a as u32 * cov.min(16) / 16;
-            let out = if a >= 255 { c } else { c.alpha(a as u8).over(Rgba::from555(self.px[i])) };
+            #[cfg(feature = "sample")]
+            crate::cost::pixels(1, (a < 255) as u64);
+            let out = if a >= 255 {
+                c
+            } else {
+                c.alpha(a as u8).over(Rgba::from555(self.px[i]))
+            };
             self.px[i] = to555(out, x, y);
         }
     }
 
     /// `c` at full coverage over pixels `x0..x1` of row `y` (already inside the clip). An opaque colour repeats every
-    /// four pixels (the dither); a translucent one goes through a four-lane memo, since what lies under a span (the
+    /// four pixels (the dither); a translucent one goes through a four-lane memo (or, for a big area, a `Lut` the caller built once), since what lies under a span (the
     /// backdrop, a flat panel) repeats every four pixels too. This is what keeps a full redraw quick on the DSi.
-    fn span(&mut self, y: i32, x0: i32, x1: i32, c: Rgba) {
+    fn span(&mut self, y: i32, x0: i32, x1: i32, c: Rgba, lut: Option<&Lut>) {
         if x0 >= x1 || c.a == 0 {
             return;
         }
         let row = (y * self.stride) as usize;
+        #[cfg(feature = "sample")]
+        crate::cost::pixels(
+            (x1 - x0) as u64,
+            if c.a == 255 { 0 } else { (x1 - x0) as u64 },
+        );
         if c.a == 255 {
-            let v = [to555(c, 0, y), to555(c, 1, y), to555(c, 2, y), to555(c, 3, y)];
-            for x in x0..x1 {
-                self.px[row + x as usize] = v[(x & 3) as usize];
+            let v = [
+                to555(c, 0, y),
+                to555(c, 1, y),
+                to555(c, 2, y),
+                to555(c, 3, y),
+            ];
+            let line = &mut self.px[row + x0 as usize..row + x1 as usize];
+            // Two pixels a store: the aligned middle of the row as u32 pairs. `align_to_mut` hands back the unaligned
+            // ends as u16, and any two u16 are a valid u32, so no invariant is left to the caller.
+            // SAFETY: u16 to u32 has no invalid bit patterns; `align_to_mut` guarantees the middle's alignment.
+            let (head, mid, tail) = unsafe { line.align_to_mut::<u32>() };
+            // the dither phase of the first pixel of `mid` and of the one after it
+            let ph = x0 as usize + head.len();
+            #[cfg(target_endian = "little")]
+            let pair = |k: usize| u32::from(v[k & 3]) | (u32::from(v[(k + 1) & 3]) << 16);
+            #[cfg(target_endian = "big")]
+            let pair = |k: usize| (u32::from(v[k & 3]) << 16) | u32::from(v[(k + 1) & 3]);
+            let (even, odd) = (pair(ph), pair(ph + 2));
+            for (k, p) in head.iter_mut().enumerate() {
+                *p = v[(x0 as usize + k) & 3];
+            }
+            let mid_len = mid.len();
+            let mut m = &mut *mid;
+            while let [a, b, rest @ ..] = m {
+                *a = even;
+                *b = odd;
+                m = rest;
+            }
+            if let [a] = m {
+                *a = even;
+            }
+            let tail_ph = ph + 2 * mid_len;
+            for (k, p) in tail.iter_mut().enumerate() {
+                *p = v[(tail_ph + k) & 3];
             }
             return;
         }
+        let bt = &BAYER_T[(y & 3) as usize];
+        if let Some(lut) = lut {
+            span_lut(
+                &mut self.px[row + x0 as usize..row + x1 as usize],
+                x0,
+                bt,
+                lut,
+            );
+            return;
+        }
+        let l = lvl(c, c.a as u32);
         let mut memo_in = [u32::MAX; 4];
         let mut memo_out = [0u16; 4];
-        for x in x0..x1 {
-            let i = row + x as usize;
-            let lane = (x & 3) as usize;
-            let p = self.px[i];
+        let line = &mut self.px[row + x0 as usize..row + x1 as usize];
+        for (k, px) in line.iter_mut().enumerate() {
+            let lane = (x0 as usize + k) & 3;
+            let p = *px;
             if memo_in[lane] != p as u32 {
                 memo_in[lane] = p as u32;
-                memo_out[lane] = to555(c.over(Rgba::from555(p)), x, y);
+                memo_out[lane] = blend555(p, c, &l, bt[lane]);
             }
-            self.px[i] = memo_out[lane];
+            *px = memo_out[lane];
         }
     }
 
@@ -364,9 +720,17 @@ impl<'a> Canvas<'a> {
             return;
         }
         let (x0, x1) = (x.max(self.x0()), (x + w).min(self.x1()));
-        for yy in y.max(self.y0())..(y + h).min(self.y1()) {
-            self.span(yy, x0, x1, c);
+        let (y0, y1) = (y.max(self.y0()), (y + h).min(self.y1()));
+        let lut = Self::lut_for(c, (x1 - x0).max(0) * (y1 - y0).max(0));
+        for yy in y0..y1 {
+            self.span(yy, x0, x1, c, lut.as_ref());
         }
+    }
+
+    /// The table for translucent `c` when `area` pixels are about to be blended with it.
+    #[inline(always)]
+    fn lut_for(c: Rgba, area: i32) -> Option<Lut> {
+        (c.a != 0 && c.a != 255 && area >= LUT_MIN).then(|| Lut::new(c))
     }
 
     pub fn clear(&mut self, c: Rgba) {
@@ -386,28 +750,28 @@ impl<'a> Canvas<'a> {
         for yy in y.max(self.y0())..(y + h).min(self.y1()) {
             let t = ((yy - y) * 256 / h.max(1)) as u32;
             let m = |a: u8, b: u8| ((a as u32 * (256 - t) + b as u32 * t) / 256) as u8;
-            let c = Rgba::new(m(top.r, bottom.r), m(top.g, bottom.g), m(top.b, bottom.b), 255);
-            self.span(yy, x0, x1, c);
+            let c = Rgba::new(
+                m(top.r, bottom.r),
+                m(top.g, bottom.g),
+                m(top.b, bottom.b),
+                255,
+            );
+            self.span(yy, x0, x1, c, None);
         }
     }
 
-    /// Coverage (0..=16) of pixel (px, py) by the rounded rectangle (x, y, w, h, r).
+    /// Coverage (0..=16) of pixel (px, py) by the rounded rectangle (x, y, w, h, r): the reference the tests hold the
+    /// panel's edge loop to.
+    #[cfg(test)]
     fn cov_rr(x: i32, y: i32, w: i32, h: i32, r: i32, px: i32, py: i32) -> u32 {
-        if w <= 0 || h <= 0 || px < x || py < y || px >= x + w || py >= y + h {
-            return 0;
-        }
-        let r = r.min(w / 2).min(h / 2).min(corner::MAX_RADIUS as i32).max(0);
-        let dx = (px - x).min(x + w - 1 - px);
-        let dy = (py - y).min(y + h - 1 - py);
-        if dx < r && dy < r {
-            corner::at(r as u16, dx as u16, dy as u16) as u32
-        } else {
-            corner::FULL as u32
-        }
+        Rr::new(x, y, w, h, r).cov(px, py)
     }
 
     fn radius(w: i32, h: i32, r: i32) -> i32 {
-        r.min(w / 2).min(h / 2).min(corner::MAX_RADIUS as i32).max(0)
+        r.min(w / 2)
+            .min(h / 2)
+            .min(corner::MAX_RADIUS as i32)
+            .max(0)
     }
 
     /// A rounded rectangle of radius `r` (clamped to half the shorter side), corners anti-aliased.
@@ -420,10 +784,12 @@ impl<'a> Canvas<'a> {
         }
         let r = Self::radius(w, h, r);
         let (cx0, cx1) = (self.x0(), self.x1());
-        for yy in y.max(self.y0())..(y + h).min(self.y1()) {
+        let (ya, yb) = (y.max(self.y0()), (y + h).min(self.y1()));
+        let lut = Self::lut_for(c, ((x + w).min(cx1) - x.max(cx0)).max(0) * (yb - ya).max(0));
+        for yy in ya..yb {
             let dy = (yy - y).min(y + h - 1 - yy);
             if dy >= r {
-                self.span(yy, x.max(cx0), (x + w).min(cx1), c);
+                self.span(yy, x.max(cx0), (x + w).min(cx1), c, lut.as_ref());
                 continue;
             }
             // a corner row: anti-aliased ends, a full middle
@@ -432,7 +798,7 @@ impl<'a> Canvas<'a> {
                 self.paint(x + dx, yy, c, a);
                 self.paint(x + w - 1 - dx, yy, c, a);
             }
-            self.span(yy, (x + r).max(cx0), (x + w - r).min(cx1), c);
+            self.span(yy, (x + r).max(cx0), (x + w - r).min(cx1), c, lut.as_ref());
         }
     }
 
@@ -447,16 +813,43 @@ impl<'a> Canvas<'a> {
     }
 
     /// One pixel of a panel's edge: the fill inside, the rim between the outer and inner shapes, the highlight.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    fn panel_px(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, xx: i32, yy: i32, fill: Rgba, rim: Rgba, hi: Rgba) {
-        let co = Self::cov_rr(x, y, w, h, r, xx, yy);
+    fn panel_px(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        xx: i32,
+        yy: i32,
+        fill: Rgba,
+        rim: Rgba,
+        hi: Rgba,
+    ) {
+        let (o, i) = Self::panel_shapes(x, y, w, h, r);
+        self.panel_edge_px(&o, &i, xx, yy, fill, rim, hi);
+    }
+
+    /// The outer and inner shape of a panel (the inner one a pixel in).
+    fn panel_shapes(x: i32, y: i32, w: i32, h: i32, r: i32) -> (Rr, Rr) {
+        (
+            Rr::new(x, y, w, h, r),
+            Rr::new(x + 1, y + 1, w - 2, h - 2, (r - 1).max(0)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn panel_edge_px(&mut self, o: &Rr, i: &Rr, xx: i32, yy: i32, fill: Rgba, rim: Rgba, hi: Rgba) {
+        let co = o.cov(xx, yy);
         if co == 0 {
             return;
         }
-        let ci = Self::cov_rr(x + 1, y + 1, w - 2, h - 2, (r - 1).max(0), xx, yy);
+        let ci = i.cov(xx, yy);
         self.paint(xx, yy, fill, ci);
         self.paint(xx, yy, rim, co.saturating_sub(ci));
-        if yy == y + 1 {
+        if yy == o.y + 1 {
             self.paint(xx, yy, hi, ci);
         }
     }
@@ -464,7 +857,23 @@ impl<'a> Canvas<'a> {
     /// A panel in the Glass manner: `fill` inside, a 1 px `rim` round the edge and a `hi` highlight along the inner top
     /// row, in one pass so translucent layers do not double up. The edges go pixel by pixel; the inside in spans.
     #[allow(clippy::too_many_arguments)]
-    pub fn panel(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, fill: Rgba, rim: Rgba, hi: Rgba) {
+    pub fn panel(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        fill: Rgba,
+        rim: Rgba,
+        hi: Rgba,
+    ) {
+        if let Some(a) = self.audit.as_deref_mut() {
+            if a.n_panels < a.panels.len() {
+                a.panels[a.n_panels] = (x, y, w, h);
+                a.n_panels += 1;
+            }
+        }
         if self.rec_shape(Op::Panel(x, y, w, h, r, fill, rim, hi)) {
             return;
         }
@@ -472,64 +881,155 @@ impl<'a> Canvas<'a> {
             self.round_rect(x, y, w, h, r, rim);
             return;
         }
-        let r = Self::radius(w, h, r);
+        let (po, pi) = Self::panel_shapes(x, y, w, h, r);
+        let r = po.r;
         let (cx0, cx1) = (self.x0(), self.x1());
-        for yy in y.max(self.y0())..(y + h).min(self.y1()) {
+        let (ya, yb) = (y.max(self.y0()), (y + h).min(self.y1()));
+        let lut = Self::lut_for(
+            fill,
+            ((x + w).min(cx1) - x.max(cx0)).max(0) * (yb - ya).max(0),
+        );
+        for yy in ya..yb {
             let dy = (yy - y).min(y + h - 1 - yy);
             if dy == 0 {
                 for xx in x.max(cx0)..(x + w).min(cx1) {
-                    self.panel_px(x, y, w, h, r, xx, yy, fill, rim, hi);
+                    self.panel_edge_px(&po, &pi, xx, yy, fill, rim, hi);
                 }
                 continue;
             }
             // the columns done pixel by pixel at each end: the corner, or just the rim
             let edge = if dy < r { r.max(1) } else { 1 };
             for xx in x.max(cx0)..(x + edge).min(cx1) {
-                self.panel_px(x, y, w, h, r, xx, yy, fill, rim, hi);
+                self.panel_edge_px(&po, &pi, xx, yy, fill, rim, hi);
             }
             for xx in (x + w - edge).max(cx0).max(x + edge)..(x + w).min(cx1) {
-                self.panel_px(x, y, w, h, r, xx, yy, fill, rim, hi);
+                self.panel_edge_px(&po, &pi, xx, yy, fill, rim, hi);
             }
             let (m0, m1) = ((x + edge).max(cx0), (x + w - edge).min(cx1));
-            self.span(yy, m0, m1, fill);
+            self.span(yy, m0, m1, fill, lut.as_ref());
             if yy == y + 1 {
-                self.span(yy, m0, m1, hi);
+                self.span(yy, m0, m1, hi, None);
             }
         }
     }
 
     /// A `width` px outline just outside the rounded rectangle (x, y, w, h, r), `gap` px away: the focus ring.
     #[allow(clippy::too_many_arguments)]
-    pub fn outline(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, gap: i32, width: i32, c: Rgba) {
+    pub fn outline(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        gap: i32,
+        width: i32,
+        c: Rgba,
+    ) {
         if self.rec_overlay(Op::Outline(x, y, w, h, r, gap, width, c)) {
             return;
         }
         let o = gap + width;
         let (ox, oy, ow, oh, or) = (x - o, y - o, w + 2 * o, h + 2 * o, r + o);
         let (ix, iy, iw, ih, ir) = (x - gap, y - gap, w + 2 * gap, h + 2 * gap, r + gap);
-        for yy in oy.max(self.y0())..(oy + oh).min(self.y1()) {
-            for xx in ox.max(self.x0())..(ox + ow).min(self.x1()) {
-                let co = Self::cov_rr(ox, oy, ow, oh, or, xx, yy);
-                let ci = Self::cov_rr(ix, iy, iw, ih, ir, xx, yy);
-                self.paint(xx, yy, c, co.saturating_sub(ci));
-            }
+        let (so, si) = (Rr::new(ox, oy, ow, oh, or), Rr::new(ix, iy, iw, ih, ir));
+        let (cx0, cx1) = (ox.max(self.x0()), (ox + ow).min(self.x1()));
+        if cx0 >= cx1 {
+            return;
         }
+        let inner = iw > 0 && ih > 0;
+        for yy in oy.max(self.y0())..(oy + oh).min(self.y1()) {
+            // Runs of the row with a known answer, left to right: full ring (a span), or nothing to draw. The rest goes
+            // pixel by pixel. Outside a rounded rectangle's corner rows its coverage is full across its width.
+            let mid = yy >= oy + so.r && yy < oy + oh - so.r;
+            let mut runs = [(0, 0, false); 3];
+            let mut nr = 0;
+            if inner && yy >= iy && yy < iy + ih {
+                // inside the inner shape: full away from its corners, so nothing to draw there
+                if mid {
+                    runs[nr] = (ox, ix, true);
+                    nr += 1;
+                }
+                if iw > 2 * si.r {
+                    runs[nr] = (ix + si.r, ix + iw - si.r, false);
+                    nr += 1;
+                }
+                if mid {
+                    runs[nr] = (ix + iw, ox + ow, true);
+                    nr += 1;
+                }
+            } else if mid {
+                runs[0] = (ox, ox + ow, true);
+                nr = 1;
+            } else {
+                runs[0] = (ox + so.r, ox + ow - so.r, true);
+                nr = 1;
+            }
+            // pixel by pixel in [a, b): only where the outer shape covers something and the inner one is not full
+            let (ob, ib) = (so.row_bounds(yy), si.row_bounds(yy));
+            let each = |cv: &mut Canvas, a: i32, b: i32| {
+                let Some((olo, ohi, _, _)) = ob else { return };
+                let (a, b) = (a.max(olo), b.min(ohi));
+                let (flo, fhi) = ib.map_or((0, 0), |i| (i.2, i.3));
+                if flo >= fhi || b <= flo || a >= fhi {
+                    for xx in a..b {
+                        cv.ring_px(&so, &si, xx, yy, c);
+                    }
+                } else {
+                    for xx in (a..flo.min(b)).chain(fhi.max(a)..b) {
+                        cv.ring_px(&so, &si, xx, yy, c);
+                    }
+                }
+            };
+            let mut at = cx0;
+            for &(a, b, full) in &runs[..nr] {
+                let (a, b) = (a.clamp(at, cx1), b.clamp(at, cx1));
+                each(self, at, a);
+                if full {
+                    self.span(yy, a, b, c, None);
+                }
+                at = b;
+            }
+            each(self, at, cx1);
+        }
+    }
+
+    /// One pixel of the focus ring: the outer shape's coverage less the inner one's.
+    #[inline]
+    fn ring_px(&mut self, so: &Rr, si: &Rr, x: i32, y: i32, c: Rgba) {
+        self.paint(x, y, c, so.cov(x, y).saturating_sub(si.cov(x, y)));
     }
 
     /// A progress ring centred on (cx, cy) (pixel centres at +0.5): outer radius `r`, `width` px thick, `track` all
     /// round, then `c` over `len`/`den` of the turn starting `start`/`den` clockwise from twelve o'clock, round caps.
     #[allow(clippy::too_many_arguments)]
-    pub fn ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, start: u32, len: u32, den: u32, c: Rgba, track: Rgba) {
+    pub fn ring(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        width: f32,
+        start: u32,
+        len: u32,
+        den: u32,
+        c: Rgba,
+        track: Rgba,
+    ) {
         if self.rec_overlay(Op::Ring(cx, cy, r, width, start, len, den, c, track)) {
             return;
         }
         // A generated mask (ring_gen.rs) when there is one for this ring and the centre is on a whole pixel: integer
         // lookups only, as the ARM9 has no FPU. The float path below stays for any other ring.
-        if let Some(m) = crate::ring_gen::find(r, width).filter(|_| cx == (cx as i32) as f32 && cy == (cy as i32) as f32) {
+        if let Some(m) = crate::ring_gen::find(r, width)
+            .filter(|_| cx == (cx as i32) as f32 && cy == (cy as i32) as f32)
+        {
             if den == 0 {
                 return;
             }
-            let (st, ln) = (((start % den) as u64 * 256 / den as u64) as u32, (len.min(den) as u64 * 256 / den as u64) as u32);
+            let (st, ln) = (
+                ((start % den) as u64 * 256 / den as u64) as u32,
+                (len.min(den) as u64 * 256 / den as u64) as u32,
+            );
             let full = len >= den;
             // the caps' centres in half pixels from the ring's centre, once
             let mid = r - width / 2.0;
@@ -558,15 +1058,25 @@ impl<'a> Canvas<'a> {
                     let mut on = full || (ln > 0 && rel < ln);
                     if let (false, Some(cs)) = (on, caps) {
                         let (dx2, dy2) = (2 * (i + m.off as i32) + 1, 2 * (j + m.off as i32) + 1);
-                        on = cs.iter().any(|&(ex, ey)| (dx2 - ex) * (dx2 - ex) + (dy2 - ey) * (dy2 - ey) <= rw2);
+                        on = cs.iter().any(|&(ex, ey)| {
+                            (dx2 - ex) * (dx2 - ex) + (dy2 - ey) * (dy2 - ey) <= rw2
+                        });
                     }
                     self.paint(x0 + i, y0 + j, if on { c } else { track }, cov);
                 }
             }
             return;
         }
-        let frac = if den == 0 { 0.0 } else { (len.min(den) as f32) / den as f32 };
-        let st = if den == 0 { 0.0 } else { (start % den.max(1)) as f32 / den as f32 };
+        let frac = if den == 0 {
+            0.0
+        } else {
+            (len.min(den) as f32) / den as f32
+        };
+        let st = if den == 0 {
+            0.0
+        } else {
+            (start % den.max(1)) as f32 / den as f32
+        };
         let (r0, r1) = (r - width, r);
         let mid = (r0 + r1) / 2.0;
         // the caps' centres, once: the start and the end of the lit arc, on the ring's middle line
@@ -581,7 +1091,9 @@ impl<'a> Canvas<'a> {
             for xx in x0..(cx + r + 2.0) as i32 {
                 let (dx, dy) = (xx as f32 + 0.5 - cx, yy as f32 + 0.5 - cy);
                 let d = sqrt(dx * dx + dy * dy);
-                let cov = (0.5 + r1 - d).clamp(0.0, 1.0).min((0.5 + d - r0).clamp(0.0, 1.0));
+                let cov = (0.5 + r1 - d)
+                    .clamp(0.0, 1.0)
+                    .min((0.5 + d - r0).clamp(0.0, 1.0));
                 let mut t = turn(dx, dy) - st;
                 if t < 0.0 {
                     t += 1.0;
@@ -612,11 +1124,21 @@ impl<'a> Canvas<'a> {
         if x + s <= self.x0() || x >= self.x1() || y + s <= self.y0() || y >= self.y1() {
             return;
         }
-        for row in 0..s {
-            for col in 0..s {
-                let cov = ic.cov((row * s + col) as u32) as u32;
-                self.paint(x + col, y + row, c, cov * 16 / 15);
-            }
+        if c.a == 0 {
+            return;
+        }
+        let lv = levels(c);
+        let (c0, c1) = ((self.x0() - x).max(0), (self.x1() - x).min(s));
+        if c1 <= c0 {
+            return;
+        }
+        for row in (self.y0() - y).max(0)..(self.y1() - y).min(s) {
+            let base = ((y + row) * self.stride + x + c0) as usize;
+            let line = &mut self.px[base..base + (c1 - c0) as usize];
+            let off = (row * s + c0) as u32;
+            paint_row(line, x + c0, y + row, c, &lv, |k| {
+                ic.cov(off + k as u32) as usize
+            });
         }
     }
 
@@ -631,15 +1153,25 @@ impl<'a> Canvas<'a> {
         }
         let mut pen = x;
         let (cx0, cy0, cx1, cy1) = (self.x0(), self.y0(), self.x1(), self.y1());
+        // the levels, worked out for the first glyph that lands in the clip
+        let mut lv: Option<[Lvl; 16]> = None;
         for ch in s.chars() {
             let g = f.glyph(ch);
             let (gx, gy) = (pen + g.left as i32, y + g.top as i32);
             // a glyph outside the clip costs nothing
             if gx + (g.w as i32) > cx0 && gx < cx1 && gy + (g.h as i32) > cy0 && gy < cy1 {
-                for row in (cy0 - gy).max(0)..(g.h as i32).min(cy1 - gy) {
-                    for col in (cx0 - gx).max(0)..(g.w as i32).min(cx1 - gx) {
-                        let a = f.cov(g.off + (row * g.w as i32 + col) as u32) as u32;
-                        self.paint(gx + col, gy + row, c, a * 16 / 15);
+                #[cfg(feature = "sample")]
+                crate::cost::glyph();
+                let (c0, c1) = ((cx0 - gx).max(0), (g.w as i32).min(cx1 - gx));
+                if c.a != 0 && c1 > c0 {
+                    let lv = lv.get_or_insert_with(|| levels(c));
+                    for row in (cy0 - gy).max(0)..(g.h as i32).min(cy1 - gy) {
+                        let base = ((gy + row) * self.stride + gx + c0) as usize;
+                        let line = &mut self.px[base..base + (c1 - c0) as usize];
+                        let off = g.off + (row * g.w as i32 + c0) as u32;
+                        paint_row(line, gx + c0, gy + row, c, lv, |k| {
+                            f.cov(off + k as u32) as usize
+                        });
                     }
                 }
             }
@@ -674,8 +1206,20 @@ impl<'a> Canvas<'a> {
             return;
         }
         let bg = Rgba::new((sr / n) as u8, (sg / n) as u8, (sb / n) as u8, 255);
-        let rect = (x, y - f.px as i32, f.width(s), f.px as i32 + f.descent as i32);
-        let mut rec = Rec { ratio: contrast(c.over(bg), bg), px: f.px, bold: f.bold, rect, ..Rec::default() };
+        let rect = (
+            x,
+            y - f.ascent as i32,
+            f.width(s),
+            f.ascent as i32 + f.descent as i32,
+        );
+        let mut rec = Rec {
+            ratio: contrast(c.over(bg), bg),
+            px: f.px,
+            bold: f.bold,
+            rect,
+            panels: self.audit.as_deref().map_or(0, |a| a.n_panels as u8),
+            ..Rec::default()
+        };
         let b = s.as_bytes();
         let mut k = b.len().min(rec.text.len());
         while !s.is_char_boundary(k) {
@@ -704,14 +1248,34 @@ impl<'a> Canvas<'a> {
     }
 
     /// `s` ending at `right`, cut with an ellipsis to fit `max` pixels; returns the width drawn.
-    pub fn text_right_fit(&mut self, f: &'static Font, right: i32, y: i32, s: &str, max: i32, c: Rgba) -> i32 {
+    pub fn text_right_fit(
+        &mut self,
+        f: &'static Font,
+        right: i32,
+        y: i32,
+        s: &str,
+        max: i32,
+        c: Rgba,
+    ) -> i32 {
         let end = fit(f, s, max);
-        let w = if end == s.len() { f.width(s) } else { f.width(&s[..end]) + f.width("…") };
+        let w = if end == s.len() {
+            f.width(s)
+        } else {
+            f.width(&s[..end]) + f.width("…")
+        };
         self.text_fit(f, right - w, y, s, max, c)
     }
 
     /// `s` cut with an ellipsis to fit `max` pixels.
-    pub fn text_fit(&mut self, f: &'static Font, x: i32, y: i32, s: &str, max: i32, c: Rgba) -> i32 {
+    pub fn text_fit(
+        &mut self,
+        f: &'static Font,
+        x: i32,
+        y: i32,
+        s: &str,
+        max: i32,
+        c: Rgba,
+    ) -> i32 {
         let end = fit(f, s, max);
         if end == s.len() {
             return self.text(f, x, y, s, c);
@@ -723,11 +1287,25 @@ impl<'a> Canvas<'a> {
     /// `s` wrapped at spaces only into at most `lines` lines of `max` pixels, `step` apart; a word too long for its
     /// line, and the last line, end in "…". Returns the number of lines drawn.
     #[allow(clippy::too_many_arguments)]
-    pub fn text_wrap(&mut self, f: &'static Font, x: i32, y: i32, s: &str, max: i32, lines: i32, step: i32, c: Rgba) -> i32 {
+    pub fn text_wrap(
+        &mut self,
+        f: &'static Font,
+        x: i32,
+        y: i32,
+        s: &str,
+        max: i32,
+        lines: i32,
+        step: i32,
+        c: Rgba,
+    ) -> i32 {
         let mut rest = s.trim();
         let mut i = 0;
         while !rest.is_empty() && i < lines {
-            let line = if i + 1 == lines { rest } else { wrap_line(f, rest, max) };
+            let line = if i + 1 == lines {
+                rest
+            } else {
+                wrap_line(f, rest, max)
+            };
             let after = &rest[line.len()..];
             if !after.is_empty() && !after.starts_with(' ') {
                 if let Some(a) = self.audit.as_deref_mut() {
@@ -756,7 +1334,11 @@ fn sincos(a: f32) -> (f32, f32) {
         // Bhaskara-style: 16x(pi - x) / (5pi^2 - 4x(pi - x)) on 0..pi, odd
         let ax = if x < 0.0 { -x } else { x };
         let v = 16.0 * ax * (PI - ax) / (5.0 * PI * PI - 4.0 * ax * (PI - ax));
-        if x < 0.0 { -v } else { v }
+        if x < 0.0 {
+            -v
+        } else {
+            v
+        }
     };
     let c = {
         let mut b = a + PI / 2.0;
@@ -810,6 +1392,73 @@ pub fn wrap_line<'s>(f: &Font, s: &'s str, max: i32) -> &'s str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokens::color as c;
+
+    /// The focus ring, pixel by pixel from the two shapes' coverage: what `outline` must equal.
+    #[allow(clippy::too_many_arguments)]
+    fn outline_ref(
+        cv: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        gap: i32,
+        width: i32,
+        c: Rgba,
+    ) {
+        let o = gap + width;
+        let so = Rr::new(x - o, y - o, w + 2 * o, h + 2 * o, r + o);
+        let si = Rr::new(x - gap, y - gap, w + 2 * gap, h + 2 * gap, r + gap);
+        for yy in cv.y0()..cv.y1() {
+            for xx in cv.x0()..cv.x1() {
+                cv.paint(xx, yy, c, so.cov(xx, yy).saturating_sub(si.cov(xx, yy)));
+            }
+        }
+    }
+
+    #[test]
+    fn outline_equals_per_pixel_reference() {
+        let (w, h) = (90, 80);
+        let seed: Vec<u16> = (0..w * h)
+            .map(|i| 0x8000 | ((i * 7919) as u16 & 0x7fff))
+            .collect();
+        for col in [Rgba::new(250, 200, 40, 255), Rgba::new(250, 200, 40, 140)] {
+            for (x, y, bw, bh, r, gap, wd) in [
+                (20, 20, 40, 30, 8, 1, 2),
+                (20, 20, 40, 30, 0, 0, 1),
+                (10, 12, 60, 50, 30, 2, 3),
+                (5, 5, 4, 3, 9, 1, 2),
+                (-3, 60, 50, 40, 6, 2, 2),
+                (30, 10, 70, 90, 10, 1, 4),
+            ] {
+                for clip in [
+                    None,
+                    Some((15, 15, 40, 30)),
+                    Some((0, 0, 20, 12)),
+                    Some((40, 30, 50, 50)),
+                ] {
+                    let (mut a, mut b) = (seed.clone(), seed.clone());
+                    for (px, reference) in [(&mut a, false), (&mut b, true)] {
+                        let mut cv = Canvas::new(px, w, h, w);
+                        if let Some((cx, cy, cw, ch)) = clip {
+                            cv.clip_to(cx, cy, cw, ch);
+                        }
+                        if reference {
+                            outline_ref(&mut cv, x, y, bw, bh, r, gap, wd, col);
+                        } else {
+                            cv.outline(x, y, bw, bh, r, gap, wd, col);
+                        }
+                    }
+                    assert!(
+                        a == b,
+                        "{x},{y} {bw}x{bh} r{r} gap{gap} w{wd} clip {clip:?} a{}",
+                        col.a
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn dither_keeps_flat_colours_flat_and_ends_exact() {
@@ -822,7 +1471,10 @@ mod tests {
         for y in 0..4 {
             for x in 0..4 {
                 let v = to555(c, x, y);
-                assert!((v & 31).abs_diff(12) <= 1 && ((v >> 5) & 31).abs_diff(20) <= 1, "{x},{y} {v:04x}");
+                assert!(
+                    (v & 31).abs_diff(12) <= 1 && ((v >> 5) & 31).abs_diff(20) <= 1,
+                    "{x},{y} {v:04x}"
+                );
             }
         }
     }
@@ -851,9 +1503,24 @@ mod tests {
     fn ring_draws_progress_from_twelve_clockwise() {
         let mut px = [0x8000u16; 40 * 40];
         let mut c = Canvas::new(&mut px, 40, 40, 40);
-        c.ring(20.0, 20.0, 16.0, 4.0, 0, 1, 4, Rgba::hex(0xffffff), Rgba::hex(0xff0000));
+        c.ring(
+            20.0,
+            20.0,
+            16.0,
+            4.0,
+            0,
+            1,
+            4,
+            Rgba::hex(0xffffff),
+            Rgba::hex(0xff0000),
+        );
         // a quarter: the top-right of the ring is lit, the bottom-left is track
-        assert_eq!(c.get(27, 6) & 0x7fff, 0x7fff, "top right {:04x}", c.get(27, 6));
+        assert_eq!(
+            c.get(27, 6) & 0x7fff,
+            0x7fff,
+            "top right {:04x}",
+            c.get(27, 6)
+        );
         assert_eq!(c.get(6, 27) & 31, 31, "bottom left is red track");
         assert_eq!((c.get(6, 27) >> 5) & 31, 0);
         assert_eq!(c.get(20, 20), 0x8000, "the middle stays clear");
@@ -875,7 +1542,13 @@ mod tests {
         let fill = Rgba::new(28, 28, 30, 168);
         let rim = Rgba::new(235, 235, 245, 36);
         let hi = Rgba::new(255, 255, 255, 20);
-        for &(x, y, w, h, r) in &[(3, 2, 50, 30, 10), (0, 0, 64, 40, 12), (5, 5, 20, 8, 4), (-4, 3, 30, 30, 15), (2, 2, 3, 3, 1)] {
+        for &(x, y, w, h, r) in &[
+            (3, 2, 50, 30, 10),
+            (0, 0, 64, 40, 12),
+            (5, 5, 20, 8, 4),
+            (-4, 3, 30, 30, 15),
+            (2, 2, 3, 3, 1),
+        ] {
             let mut a = [0u16; 64 * 48];
             let mut b = [0u16; 64 * 48];
             {
@@ -901,19 +1574,148 @@ mod tests {
                     }
                 }
             }
-            assert!(a == b, "panel {x},{y} {w}x{h} r{r} differs from the per-pixel reference");
+            assert!(
+                a == b,
+                "panel {x},{y} {w}x{h} r{r} differs from the per-pixel reference"
+            );
+        }
+    }
+
+    #[test]
+    fn lut_span_matches_per_pixel_blend() {
+        // every input pixel, every dither phase, several colours and alphas
+        let cols = [
+            Rgba::new(0, 0, 0, c::SCRIM_ALPHA),
+            Rgba::new(28, 28, 30, 168),
+            Rgba::new(235, 235, 245, 36),
+            Rgba::new(255, 255, 255, 20),
+            Rgba::new(127, 143, 224, 200),
+            Rgba::new(255, 0, 128, 1),
+            Rgba::new(10, 250, 77, 254),
+            Rgba::new(255, 255, 255, 128),
+        ];
+        let mut line = [0u16; 32768];
+        for c0 in cols {
+            let lut = Lut::new(c0);
+            for y in 0..4i32 {
+                for x0 in 0..4i32 {
+                    for (i, p) in line.iter_mut().enumerate() {
+                        *p = i as u16;
+                    }
+                    span_lut(&mut line, x0, &BAYER_T[y as usize], &lut);
+                    for (i, &got) in line.iter().enumerate() {
+                        let want = to555(c0.over(Rgba::from555(i as u16)), x0 + i as i32, y);
+                        assert_eq!(got, want, "{c0:?} in {i:04x} x0 {x0} y {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lut_span_handles_every_alignment_and_length() {
+        let c0 = Rgba::new(0, 0, 0, c::SCRIM_ALPHA);
+        let lut = Lut::new(c0);
+        let src: [u16; 40] = core::array::from_fn(|i| (i as u16).wrapping_mul(0x0b3d) & 0x7fff);
+        for start in 0..4usize {
+            for len in 0..=24usize {
+                for x0 in 0..4i32 {
+                    let mut line = src;
+                    span_lut(&mut line[start..start + len], x0, &BAYER_T[1], &lut);
+                    for (i, &got) in line.iter().enumerate() {
+                        let want = if (start..start + len).contains(&i) {
+                            let x = x0 + (i - start) as i32;
+                            to555(c0.over(Rgba::from555(src[i])), x, 1)
+                        } else {
+                            src[i]
+                        };
+                        assert_eq!(got, want, "start {start} len {len} x0 {x0} px {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn big_translucent_fill_matches_the_memo_path() {
+        let c0 = Rgba::new(0, 0, 0, c::SCRIM_ALPHA);
+        let mut a = [0u16; 64 * 48];
+        let mut b = [0u16; 64 * 48];
+        let mut ca = Canvas::new(&mut a, 64, 48, 64);
+        ca.gradient(0, 0, 64, 48, Rgba::hex(0x0b1630), Rgba::hex(0xe0e0f0));
+        ca.fill(3, 2, 50, 40, c0);
+        let mut cb = Canvas::new(&mut b, 64, 48, 64);
+        cb.gradient(0, 0, 64, 48, Rgba::hex(0x0b1630), Rgba::hex(0xe0e0f0));
+        for yy in 2..42 {
+            cb.span(yy, 3, 53, c0, None);
+        }
+        assert!(a == b);
+    }
+
+    #[test]
+    fn outline_matches_pixel_by_pixel() {
+        let c = Rgba::new(127, 143, 224, 200);
+        for &(x, y, w, h, r, gap, width) in &[
+            (10, 8, 40, 24, 8, 2, 2),
+            (10, 8, 40, 24, 30, 1, 2),
+            (4, 4, 6, 6, 3, 2, 3),
+            (-3, 5, 30, 12, 6, 2, 2),
+            (40, 30, 40, 40, 10, 0, 1),
+            (12, 10, 1, 1, 0, 2, 2),
+            (20, 10, 0, 10, 4, 2, 2),
+        ] {
+            let mut a = [0u16; 64 * 48];
+            let mut b = [0u16; 64 * 48];
+            {
+                let mut ca = Canvas::new(&mut a, 64, 48, 64);
+                ca.gradient(0, 0, 64, 48, Rgba::hex(0x0b1630), Rgba::hex(0x020306));
+                ca.outline(x, y, w, h, r, gap, width, c);
+            }
+            {
+                let mut cb = Canvas::new(&mut b, 64, 48, 64);
+                cb.gradient(0, 0, 64, 48, Rgba::hex(0x0b1630), Rgba::hex(0x020306));
+                let o = gap + width;
+                for yy in 0..48 {
+                    for xx in 0..64 {
+                        let co = Canvas::cov_rr(x - o, y - o, w + 2 * o, h + 2 * o, r + o, xx, yy);
+                        let ci = Canvas::cov_rr(
+                            x - gap,
+                            y - gap,
+                            w + 2 * gap,
+                            h + 2 * gap,
+                            r + gap,
+                            xx,
+                            yy,
+                        );
+                        cb.paint(xx, yy, c, co.saturating_sub(ci));
+                    }
+                }
+            }
+            assert!(
+                a == b,
+                "outline {x},{y} {w}x{h} r{r} gap{gap} width{width} differs"
+            );
         }
     }
 
     #[test]
     fn wraps_only_at_spaces() {
         let f = &crate::text::SANS_9;
-        for (s, max) in [("Example Game", 36), ("Cooking Mama", 36), ("fireda-engine", 40), ("Kirby Mass Attack", 40), ("a b c", 5)] {
+        for (s, max) in [
+            ("Example Game", 36),
+            ("Cooking Mama", 36),
+            ("fireda-engine", 40),
+            ("Kirby Mass Attack", 40),
+            ("a b c", 5),
+        ] {
             let mut rest = s;
             while !rest.is_empty() {
                 let line = wrap_line(f, rest, max);
                 let after = &rest[line.len()..];
-                assert!(after.is_empty() || after.starts_with(' '), "{s:?} broke inside a word after {line:?}");
+                assert!(
+                    after.is_empty() || after.starts_with(' '),
+                    "{s:?} broke inside a word after {line:?}"
+                );
                 rest = after.trim_start();
             }
         }
@@ -922,7 +1724,16 @@ mod tests {
         {
             let mut c = Canvas::new(&mut px, 64, 40, 64);
             c.audit = Some(&mut a);
-            c.text_wrap(f, 0, 10, "Example Dungeon", 36, 2, 10, Rgba::hex(0xffffff));
+            c.text_wrap(
+                f,
+                0,
+                10,
+                "Example Dungeon",
+                36,
+                2,
+                10,
+                Rgba::hex(0xffffff),
+            );
         }
         assert_eq!(a.splits, 0);
     }
@@ -934,9 +1745,28 @@ mod tests {
         c.round_rect(-10, -10, 40, 40, 9, Rgba::hex(0xffffff));
         c.fill(10, 10, 100, 100, Rgba::hex(0xff0000));
         c.text(&crate::text::BOLD_23, -5, 30, "Wg", Rgba::hex(0xffffff));
-        c.ring(0.0, 0.0, 30.0, 3.0, 1, 2, 3, Rgba::hex(0xffffff), Rgba::hex(0x333333));
+        c.ring(
+            0.0,
+            0.0,
+            30.0,
+            3.0,
+            1,
+            2,
+            3,
+            Rgba::hex(0xffffff),
+            Rgba::hex(0x333333),
+        );
         c.outline(-3, -3, 30, 30, 6, 2, 2, Rgba::hex(0x7f8fe0));
-        c.panel(-4, 8, 40, 20, 8, Rgba::new(28, 28, 30, 168), Rgba::new(235, 235, 245, 36), Rgba::new(255, 255, 255, 20));
+        c.panel(
+            -4,
+            8,
+            40,
+            20,
+            8,
+            Rgba::new(28, 28, 30, 168),
+            Rgba::new(235, 235, 245, 36),
+            Rgba::new(255, 255, 255, 20),
+        );
         assert_eq!(c.get(0, 0), 0xFFFF);
     }
 

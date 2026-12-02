@@ -51,6 +51,9 @@ try() {
     fi
 }
 
+# Each line below plants its bug in `code` (an executable line of rules.rs) unless its group comment says `statement` (a `//@` line).
+# Every `from` text occurs exactly once in rules.rs, so the line named is the one that changes (`try` replaces the first match).
+
 # first_line: the selection on the top line instead of the second, the grid scrolled one past its end, the last page
 # entered one line late
 try 'let want = if sel > 0 { sel - 1 } else { 0 };' 'let want = if sel > 0 { sel } else { 0 };'
@@ -66,7 +69,18 @@ try 'let x0 = if r.0 > 0 { r.0 } else { 0 };' 'let x0 = if r.0 > 1 { r.0 } else 
 try '        && a.0 < b.0 + b.2' '        && a.0 <= b.0 + b.2'
 try 'let r = a.2 > 0' 'let r = a.2 >= 0'
 # union: the right edge taken from one rectangle only
-try 'let x1 = if a.0 + a.2 > b.0 + b.2 { a.0 + a.2 } else { b.0 + b.2 };' 'let x1 = if a.0 + a.2 > b.0 + b.2 { a.0 + a.2 } else { a.0 + a.2 };'
+try $'    } else {\n        b.0 + b.2\n    };\n    let y1' $'    } else {\n        a.0 + a.2\n    };\n    let y1'
+# round255: the rounding constant off by one, a shift of 9 for 8
+try 'let t = x + 128;' 'let t = x + 127;'
+try '(t + (t >> 8)) >> 8' '(t + (t >> 9)) >> 8'
+# bucket: the 0.5 ms edge moved, a time of exactly 8 ms put below its edge, the last bucket past EDGES
+try '    if us < 500 {' '    if us < 400 {'
+try '} else if us < 8000 {' '} else if us <= 8000 {'
+try $'    } else {\n        10\n    }' $'    } else {\n        11\n    }'
+# MAX_BLEND above 255 * 255 (code: round255 would take numerators its proof does not cover); `statement`: the edge table's 4 ms
+# written as 8 ms (a `//@` line of `edge`: the spec no longer matches the code's chain)
+try 'pub const MAX_BLEND: u32 = 65025;' 'pub const MAX_BLEND: u32 = 65535;'
+try 'else if k == 3 { 4000 }' 'else if k == 3 { 8000 }'
 
 echo "mutants refused: $killed"
 echo "mutants: $killed refused by verification, $weak refused without a verification run"

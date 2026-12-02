@@ -1,0 +1,8 @@
+[package]
+name = "fortuna-drive"
+version = "0.1.0"
+edition = "2021"
+description = "Fortuna (DSi) and the Drive: the browse route and its answer, card paths for downloaded files, and the rules a download's pieces are checked by (no_std + alloc, no I/O)"
+
+[dependencies]
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

@@ -22,6 +22,7 @@ extern crate std;
 
 pub mod banner;
 pub mod cache;
+pub mod fingerprint;
 pub mod index;
 pub mod names;
 pub mod platform;

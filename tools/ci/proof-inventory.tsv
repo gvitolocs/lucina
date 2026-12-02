@@ -5,6 +5,8 @@ deep/tlc/idle-wake	deep	deep	ONLY=idle-wake VERIFY_HEAVY=1 TLA_MAX_STATES=200000
 deep/tlc/timerq-next-deadline	deep	deep	ONLY=timerq-next-deadline VERIFY_HEAVY=1 TLA_MAX_STATES=2000000000 CHECKER=tlc TLC_HEAP=10g JAVA=java TLA_JAR="$HOME/tla2tools.jar" bash specs/juno/run.sh	specs/juno/timerq-next-deadline/,specs/juno/run.sh
 full/verify-sh	full	full	scripts/verify.sh	verification/
 models/stateright	models	models	scripts/verify-models.sh	Cargo.lock,Cargo.toml,crates/,scripts/verify-models.sh
+mutants/fortuna-boot	fortuna	mutants	verification/fortuna-boot/mutants.sh	boards/fortuna-boot/,verification/fortuna-boot/
+mutants/fortuna-drive	fortuna	mutants	verification/fortuna-drive/mutants.sh	boards/fortuna-drive/,verification/fortuna-drive/
 mutants/fortuna-library	fortuna	mutants	verification/fortuna-library/mutants.sh	boards/fortuna-library/,verification/fortuna-library/
 mutants/fortuna-look	fortuna	mutants	verification/fortuna-look/mutants.sh	boards/fortuna-look/,verification/fortuna-look/
 mutants/fortuna-ring	fortuna	mutants	verification/fortuna-ring/mutants.sh	boards/fortuna-ring/,verification/fortuna-ring/
@@ -74,6 +76,8 @@ mutants/net-installer	boot-storage	mutants	verification/net-installer/mutants.sh
 mutants/phone-glass	juno-gpu-media	mutants	verification/phone-glass/mutants.sh	apps/lucina-glass/,verification/phone-glass/
 mutants/voice-stream	juno-audio-voice	mutants	verification/voice-stream/mutants.sh	drivers/lucina-voice-stream/,verification/voice-stream/
 mutations/global	global-mutations	mutations	scripts/verify-mutations.sh	scripts/verify-mutations.sh,verification/
+shipped/fortuna-boot/rules	fortuna	shipped	boards/fortuna-boot/src/rules.rs	boards/fortuna-boot/
+shipped/fortuna-drive/rules	fortuna	shipped	boards/fortuna-drive/src/rules.rs	boards/fortuna-drive/
 shipped/fortuna-library/rules	fortuna	shipped	boards/fortuna-library/src/rules.rs	boards/fortuna-library/
 shipped/fortuna-look/rules	fortuna	shipped	boards/fortuna-look/src/rules.rs	boards/fortuna-look/
 shipped/fortuna-ring/rules	fortuna	shipped	boards/fortuna-ring/src/rules.rs	boards/fortuna-ring/

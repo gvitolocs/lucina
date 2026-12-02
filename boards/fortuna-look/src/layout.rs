@@ -44,7 +44,10 @@ impl Rect {
         Rect::new(self.x + d, self.y + d, self.w - 2 * d, self.h - 2 * d)
     }
     pub const fn apart(&self, o: &Rect) -> bool {
-        self.x >= o.x + o.w || o.x >= self.x + self.w || self.y >= o.y + o.h || o.y >= self.y + self.h
+        self.x >= o.x + o.w
+            || o.x >= self.x + self.w
+            || self.y >= o.y + o.h
+            || o.y >= self.y + self.h
     }
 }
 
@@ -88,7 +91,11 @@ pub const fn tab(i: usize) -> Rect {
         j += 1;
     }
     // the last segment takes the rounding, so the five tile the bar
-    let w = if i == TABS - 1 { TAB_BAR.x + TAB_BAR.w - 2 - x } else { TAB_LABEL_W[i] + pad };
+    let w = if i == TABS - 1 {
+        TAB_BAR.x + TAB_BAR.w - 2 - x
+    } else {
+        TAB_LABEL_W[i] + pad
+    };
     Rect::new(x, TAB_BAR.y + 2, w, TAP)
 }
 
@@ -101,16 +108,67 @@ pub fn tab_at(x: i32, y: i32) -> Option<usize> {
 /// The last game played: its cover, title, when, and the big round Play.
 pub const CONTINUE: Rect = Rect::new(EDGE, 6, SCREEN_W - 2 * EDGE, 86);
 pub const CONTINUE_COVER: Rect = Rect::new(CONTINUE.x + 8, CONTINUE.y + 8, 66, 70);
-pub const PLAY: Rect = Rect::new(CONTINUE.x + CONTINUE.w - 10 - 44, CONTINUE.y + (CONTINUE.h - 44) / 2, 44, 44);
-/// Pinned under it on a dock: Fortuna's own games, then Lucina.
-pub const PINS: usize = 3;
+pub const PLAY: Rect = Rect::new(
+    CONTINUE.x + CONTINUE.w - 10 - 44,
+    CONTINUE.y + (CONTINUE.h - 44) / 2,
+    44,
+    44,
+);
+/// Pinned under it on a dock: Fortuna's own games, Lucina, and the Test pin (starts FireRed at once).
+pub const PINS: usize = 4;
 /// The pin that opens the Lucina tab.
 pub const PIN_LUCINA: usize = 2;
+/// The Test pin: starts sd:/Games/example.gba, or says why it cannot.
+pub const PIN_TEST: usize = 3;
 pub const PIN_W: i32 = (SCREEN_W - 2 * EDGE - (PINS as i32 - 1) * 8) / PINS as i32;
 pub const PIN_H: i32 = 56;
 pub const fn pin(i: usize) -> Rect {
-    Rect::new(EDGE + i as i32 * (PIN_W + 8), CONTINUE.y + CONTINUE.h + GAP, PIN_W, PIN_H)
+    Rect::new(
+        EDGE + i as i32 * (PIN_W + 8),
+        CONTINUE.y + CONTINUE.h + GAP,
+        PIN_W,
+        PIN_H,
+    )
 }
+
+// ---- the top screen's Home dashboard: one grid ---------------------------------------------------------------------
+//
+// Two equal columns and three rows, every tile on the same edges: EDGE on the left, right and bottom, GAP between.
+// Inside a tile the text starts TILE_PAD from the edge and may use the rest of the width (`tile_inner`); the rows of a
+// tile share baselines (header, first line, second line), so the tiles of a row read as one.
+
+/// The width of one of the two columns.
+pub const DASH_COL_W: i32 = (SCREEN_W - 2 * EDGE - GAP) / 2;
+/// Text starts this far inside a tile.
+pub const TILE_PAD: i32 = 8;
+/// The room for text across a tile of width `w`.
+pub const fn tile_inner(w: i32) -> i32 {
+    w - 2 * TILE_PAD
+}
+/// The clock, the date and the battery: both columns wide.
+pub const DASH_HEAD: Rect = Rect::new(EDGE, EDGE, SCREEN_W - 2 * EDGE, 50);
+pub const DASH_WIFI: Rect = Rect::new(EDGE, DASH_HEAD.y + DASH_HEAD.h + GAP, DASH_COL_W, 52);
+pub const DASH_UPTIME: Rect = Rect::new(SCREEN_W - EDGE - DASH_COL_W, DASH_WIFI.y, DASH_COL_W, 52);
+pub const DASH_ACTIVITY: Rect = Rect::new(
+    EDGE,
+    DASH_WIFI.y + DASH_WIFI.h + GAP,
+    DASH_COL_W,
+    SCREEN_H - EDGE - (DASH_WIFI.y + DASH_WIFI.h + GAP),
+);
+pub const DASH_WATCHDOG: Rect =
+    Rect::new(DASH_UPTIME.x, DASH_ACTIVITY.y, DASH_COL_W, DASH_ACTIVITY.h);
+/// The tiles, in drawing order.
+pub const DASH_TILES: [Rect; 5] = [
+    DASH_HEAD,
+    DASH_WIFI,
+    DASH_UPTIME,
+    DASH_ACTIVITY,
+    DASH_WATCHDOG,
+];
+/// Baselines inside a tile (from its top): the header label, the first line, the second line.
+pub const TILE_HEADER: i32 = 17;
+pub const TILE_LINE1: i32 = 40;
+pub const TILE_LINE2: i32 = 55;
 
 // ---- lists (Files, System, search results): one row component -------------------------------------------------
 
@@ -125,15 +183,23 @@ pub fn row_at(x: i32, y: i32, n: i32) -> Option<i32> {
     (0..n.min(LIST_ROWS)).find(|&i| row(i).contains(x, y))
 }
 
+/// Files: the search field above the list (the list's rows are slots 1.. of `row`).
+pub const FILES_SEARCH: Rect = Rect::new(EDGE, 4, SCREEN_W - 2 * EDGE, TAP);
+
 /// The System screen: its rows, then the Restart button under them.
 pub const SYSTEM_ROWS: i32 = 4;
-pub const RESTART: Rect = Rect::new(EDGE, LIST_TOP + SYSTEM_ROWS * ROW_H + 4, SCREEN_W - 2 * EDGE, TAP);
+pub const RESTART: Rect = Rect::new(
+    EDGE,
+    LIST_TOP + SYSTEM_ROWS * ROW_H + 4,
+    SCREEN_W - 2 * EDGE,
+    TAP,
+);
 
 // ---- Games: search, platform filters, the cover grid -----------------------------------------------------------
 
 pub const FILTERS: usize = 4;
 pub const FILTER_NAMES: [&str; FILTERS] = ["All", "DS", "GBA", "Game Boy"];
-const FILTER_W: [i32; FILTERS] = [30, 30, 38, 62];
+const FILTER_W: [i32; FILTERS] = [28, 28, 36, 70];
 const FILTER_GAP: i32 = 4;
 const fn filters_w() -> i32 {
     FILTER_W[0] + FILTER_W[1] + FILTER_W[2] + FILTER_W[3] + 3 * FILTER_GAP
@@ -162,7 +228,12 @@ pub const GRID_LINES: usize = 2;
 pub const CELL_W: i32 = (SCREEN_W - 2 * EDGE - (GRID_COLS as i32 - 1) * 4) / GRID_COLS as i32;
 /// The box a cover is fitted into in cell `col` of on-screen line `line`.
 pub const fn cover_box(line: usize, col: usize) -> Rect {
-    Rect::new(EDGE + col as i32 * (CELL_W + 4) + 2, GRID_TOP + line as i32 * LINE_H + LINE_HEAD, CELL_W - 4, COVER_H)
+    Rect::new(
+        EDGE + col as i32 * (CELL_W + 4) + 2,
+        GRID_TOP + line as i32 * LINE_H + LINE_HEAD,
+        CELL_W - 4,
+        COVER_H,
+    )
 }
 pub fn cell_at(x: i32, y: i32) -> Option<(usize, usize)> {
     for line in 0..GRID_LINES {
@@ -218,20 +289,34 @@ pub enum Key {
 pub const fn key(i: usize) -> (Key, Rect) {
     // x positions in 1/10 px: ten cells of 25.6 px across 256
     const fn cell(c10: i32, w10: i32, row: i32) -> Rect {
-        Rect::new(c10 / 10, KB_TOP + row * KEY_PITCH_Y, (c10 + w10) / 10 - c10 / 10, KEY_PITCH_Y)
+        Rect::new(
+            c10 / 10,
+            KB_TOP + row * KEY_PITCH_Y,
+            (c10 + w10) / 10 - c10 / 10,
+            KEY_PITCH_Y,
+        )
     }
     let i = i as i32;
     if i < 10 {
-        (Key::Char(KB_LETTERS[0].as_bytes()[i as usize]), cell(i * 256, 256, 0))
+        (
+            Key::Char(KB_LETTERS[0].as_bytes()[i as usize]),
+            cell(i * 256, 256, 0),
+        )
     } else if i < 19 {
         let j = i - 10;
-        (Key::Char(KB_LETTERS[1].as_bytes()[j as usize]), cell(128 + j * 256, 256, 1))
+        (
+            Key::Char(KB_LETTERS[1].as_bytes()[j as usize]),
+            cell(128 + j * 256, 256, 1),
+        )
     } else if i < 28 {
         let j = i - 19;
         if j == 0 {
             (Key::Shift, cell(0, 384, 2))
         } else if j <= 7 {
-            (Key::Char(KB_LETTERS[2].as_bytes()[(j - 1) as usize]), cell(384 + (j - 1) * 256, 256, 2))
+            (
+                Key::Char(KB_LETTERS[2].as_bytes()[(j - 1) as usize]),
+                cell(384 + (j - 1) * 256, 256, 2),
+            )
         } else {
             (Key::Back, cell(384 + 7 * 256, 2560 - 384 - 7 * 256, 2))
         }
@@ -245,7 +330,10 @@ pub const fn key(i: usize) -> (Key, Rect) {
 }
 
 pub fn key_at(x: i32, y: i32) -> Option<Key> {
-    (0..KEYS).map(key).find(|(_, r)| r.contains(x, y)).map(|(k, _)| k)
+    (0..KEYS)
+        .map(key)
+        .find(|(_, r)| r.contains(x, y))
+        .map(|(k, _)| k)
 }
 
 // ---- dialogs ------------------------------------------------------------------------------------------------------
@@ -273,7 +361,9 @@ pub enum Dir {
 /// The focusable rectangle the d-pad moves to from `from` in `dir`: the nearest whose centre lies in that direction
 /// (distance along the direction, plus twice the sideways offset, so straight lines win), or `from` if none.
 pub fn nav(rects: &[Rect], from: usize, dir: Dir) -> usize {
-    let Some(f) = rects.get(from) else { return from };
+    let Some(f) = rects.get(from) else {
+        return from;
+    };
     let (fx, fy) = (f.cx(), f.cy());
     let mut best: Option<(i32, usize)> = None;
     for (i, r) in rects.iter().enumerate() {
@@ -304,16 +394,32 @@ mod tests {
 
     fn tappable(r: Rect, what: &str) {
         assert!(r.w >= TAP && r.h >= TAP, "{what} {r:?} is under {TAP} px");
-        assert!(r.x >= 0 && r.y >= 0 && r.right() <= SCREEN_W && r.bottom() <= SCREEN_H, "{what} {r:?} is off screen");
+        assert!(
+            r.x >= 0 && r.y >= 0 && r.right() <= SCREEN_W && r.bottom() <= SCREEN_H,
+            "{what} {r:?} is off screen"
+        );
     }
 
     #[test]
     fn tab_labels_fit_their_segments() {
         for (i, n) in TAB_NAMES.iter().enumerate() {
-            assert_eq!(crate::skin::HEADLINE.width(n), TAB_LABEL_W[i], "TAB_LABEL_W[{i}] is not the width of {n:?}");
-            assert!(tab(i).w >= TAB_LABEL_W[i] + 8, "{n:?} has under 4 px each side in {:?}", tab(i));
+            assert_eq!(
+                crate::skin::HEADLINE.width(n),
+                TAB_LABEL_W[i],
+                "TAB_LABEL_W[{i}] is not the width of {n:?}"
+            );
+            assert!(
+                tab(i).w >= TAB_LABEL_W[i] + 8,
+                "{n:?} has under 4 px each side in {:?}",
+                tab(i)
+            );
             if i > 0 {
-                assert_eq!(tab(i).x, tab(i - 1).right(), "tabs {} and {i} do not touch", i - 1);
+                assert_eq!(
+                    tab(i).x,
+                    tab(i - 1).right(),
+                    "tabs {} and {i} do not touch",
+                    i - 1
+                );
             }
         }
         assert_eq!(tab(TABS - 1).right(), TAB_BAR.right() - 2);
@@ -328,7 +434,12 @@ mod tests {
         for i in 0..PINS {
             tappable(pin(i), "pin");
             assert!(pin(i).bottom() <= CONTENT_BOTTOM);
+            if i > 0 {
+                assert!(pin(i - 1).apart(&pin(i)));
+            }
         }
+        assert!(pin(PINS - 1).right() <= SCREEN_W - EDGE);
+        assert!(CONTINUE.bottom() <= pin(0).y);
         for i in 0..LIST_ROWS {
             tappable(row(i), "row");
         }
@@ -338,7 +449,11 @@ mod tests {
         tappable(SEARCH, "search");
         for i in 0..FILTERS {
             tappable(filter(i), "filter");
-            assert!(filter(i).right() <= SCREEN_W - EDGE, "filter {i} {:?}", filter(i));
+            assert!(
+                filter(i).right() <= SCREEN_W - EDGE,
+                "filter {i} {:?}",
+                filter(i)
+            );
             assert!(filter(i).apart(&SEARCH));
         }
         for i in 0..RESULT_ROWS {
@@ -346,7 +461,7 @@ mod tests {
             assert!(result_row(i).bottom() <= KB_TOP);
         }
         let a = alert(96);
-        for n in 1..=2 {
+        for n in 1..=3 {
             for i in 0..n {
                 tappable(alert_button(a, i, n), "alert button");
             }
@@ -376,7 +491,11 @@ mod tests {
         }
         assert_eq!(letters, 26);
         // rows 0, 2 and 3 run edge to edge
-        for y in [KB_TOP + 1, KB_TOP + 2 * KEY_PITCH_Y + 1, KB_TOP + 3 * KEY_PITCH_Y + 1] {
+        for y in [
+            KB_TOP + 1,
+            KB_TOP + 2 * KEY_PITCH_Y + 1,
+            KB_TOP + 3 * KEY_PITCH_Y + 1,
+        ] {
             for x in 0..SCREEN_W {
                 assert!(key_at(x, y).is_some(), "gap at ({x},{y})");
             }
@@ -412,7 +531,10 @@ mod tests {
         for total in 0..12 {
             for sel in 0..total {
                 let f = first_line(sel, total);
-                assert!(sel >= f && sel < f + GRID_LINES, "sel {sel} of {total} off screen at {f}");
+                assert!(
+                    sel >= f && sel < f + GRID_LINES,
+                    "sel {sel} of {total} off screen at {f}"
+                );
             }
         }
     }
@@ -422,7 +544,13 @@ mod tests {
         let b = cover_box(0, 0);
         for (w, h) in [(9, 10), (1, 1), (7, 8), (16, 9)] {
             let c = fit(b, w, h);
-            assert!(c.w <= b.w && c.h <= b.h && c.x >= b.x && c.right() <= b.right() && c.bottom() == b.bottom());
+            assert!(
+                c.w <= b.w
+                    && c.h <= b.h
+                    && c.x >= b.x
+                    && c.right() <= b.right()
+                    && c.bottom() == b.bottom()
+            );
             assert!((c.w * h - c.h * w).abs() <= w.max(h), "{w}:{h} -> {c:?}");
         }
     }
@@ -437,4 +565,52 @@ mod tests {
         assert_eq!(nav(&grid, 3, Dir::Right), 3);
         assert_eq!(nav(&grid, 99, Dir::Up), 99);
     }
+
+    #[test]
+    fn the_dashboard_is_one_grid_with_equal_margins() {
+        for t in DASH_TILES {
+            assert!(
+                t.x >= EDGE && t.right() <= SCREEN_W - EDGE,
+                "{t:?} leaves the side margins"
+            );
+            assert!(
+                t.y >= EDGE && t.bottom() <= SCREEN_H - EDGE,
+                "{t:?} leaves the top and bottom margins"
+            );
+        }
+        // the margins are equal on every side, and the gaps between tiles are the one GAP
+        assert_eq!(DASH_HEAD.x, EDGE);
+        assert_eq!(DASH_HEAD.y, EDGE);
+        assert_eq!(SCREEN_W - DASH_HEAD.right(), EDGE);
+        assert_eq!(SCREEN_H - DASH_ACTIVITY.bottom(), EDGE);
+        assert_eq!(SCREEN_H - DASH_WATCHDOG.bottom(), EDGE);
+        assert_eq!(DASH_WIFI.y - DASH_HEAD.bottom(), GAP);
+        assert_eq!(DASH_ACTIVITY.y - DASH_WIFI.bottom(), GAP);
+        assert_eq!(DASH_UPTIME.x - DASH_WIFI.right(), GAP);
+        assert_eq!(DASH_WATCHDOG.x - DASH_ACTIVITY.right(), GAP);
+        // both rows of tiles share the columns
+        assert_eq!(
+            (DASH_WIFI.x, DASH_WIFI.w),
+            (DASH_ACTIVITY.x, DASH_ACTIVITY.w)
+        );
+        assert_eq!(
+            (DASH_UPTIME.x, DASH_UPTIME.w),
+            (DASH_WATCHDOG.x, DASH_WATCHDOG.w)
+        );
+        assert_eq!(DASH_UPTIME.right(), DASH_HEAD.right());
+        // the tiles do not overlap
+        for (i, a) in DASH_TILES.iter().enumerate() {
+            for b in &DASH_TILES[i + 1..] {
+                assert!(a.apart(b), "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    // the first line (and the uptime value, 4 px lower) and the second line fit under their baselines in every tile
+    const _: () = assert!(
+        TILE_LINE1 + 4 <= DASH_WIFI.h
+            && TILE_LINE1 + 4 <= DASH_UPTIME.h
+            && TILE_HEADER < TILE_LINE1
+    );
+    const _: () = assert!(TILE_LINE2 + 2 <= DASH_ACTIVITY.h && TILE_LINE2 + 2 <= DASH_WATCHDOG.h);
 }

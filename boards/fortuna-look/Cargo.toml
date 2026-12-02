@@ -18,3 +18,15 @@ png = "0.18"
 [[example]]
 name = "mockup"
 required-features = ["sample"]
+
+[[example]]
+name = "cost"
+required-features = ["sample"]
+
+[[test]]
+name = "cost_counts"
+required-features = ["sample"]
+
+[[test]]
+name = "golden"
+required-features = ["sample"]

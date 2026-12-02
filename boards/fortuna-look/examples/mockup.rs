@@ -50,7 +50,12 @@ fn write_pair(dir: &Path, name: &str, top: &[u16], bottom: &[u16]) {
             big[i..i + 3].copy_from_slice(&rgb[j..j + 3]);
         }
     }
-    save(&dir.join(format!("{name}@3x.png")), W * s, total_h * s, &big);
+    save(
+        &dir.join(format!("{name}@3x.png")),
+        W * s,
+        total_h * s,
+        &big,
+    );
 }
 
 fn save(path: &Path, w: usize, h: usize, rgb: &[u8]) {
@@ -58,7 +63,10 @@ fn save(path: &Path, w: usize, h: usize, rgb: &[u8]) {
     let mut e = png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
     e.set_color(png::ColorType::Rgb);
     e.set_depth(png::BitDepth::Eight);
-    e.write_header().expect("png header").write_image_data(rgb).expect("png data");
+    e.write_header()
+        .expect("png header")
+        .write_image_data(rgb)
+        .expect("png data");
     println!("{}", path.display());
 }
 

@@ -7,10 +7,12 @@ use core::cmp::Ordering;
 use core::fmt;
 
 /// The program that runs a game. Every one of them is booted through Fortuna's own launch path (nds-bootstrap's ini
-/// and the Unlaunch autoload block, `QUIT_PATH` back to `sd:/FORTUNA.NDS`), never a bare reboot.
+/// and the Unlaunch autoload block, `QUIT_PATH` back to `sd:/BOOT.NDS`, which is Fortuna since v1.68), never a bare reboot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runner {
-    /// `.nds` / `.dsi`: nds-bootstrap in DSi mode.
+    /// `.nds` / `.dsi`: nds-bootstrap, which boots a DS game in DS mode and a `.dsi` in DSi mode
+    /// (see [`crate::Platform::dsi_mode`]). Both go through `sd:/_nds/nds-bootstrap-release.nds`,
+    /// never through the ROM file itself.
     Nds,
     /// `.gba`: GBARunner2 through nds-bootstrap-hb (the same runner the GBA tiles start).
     Gba,
@@ -157,8 +159,12 @@ fn best(hay: &str, word: &str) -> Option<Hit> {
                 Some(p) if !fold(p).is_alphanumeric() => 1,
                 Some(_) => 2,
             };
-            if out.map_or(true, |o| rank < o.rank) {
-                out = Some(Hit { rank, start: i, end });
+            if out.is_none_or(|o| rank < o.rank) {
+                out = Some(Hit {
+                    rank,
+                    start: i,
+                    end,
+                });
             }
             if rank == 0 {
                 break;
@@ -182,7 +188,11 @@ pub fn hit(query: &str, name: &str) -> Option<Hit> {
         }
     }
     Some(match first {
-        None => Hit { rank: 0, start: 0, end: 0 },
+        None => Hit {
+            rank: 0,
+            start: 0,
+            end: 0,
+        },
         Some(h) => Hit { rank: worst, ..h },
     })
 }
@@ -241,7 +251,9 @@ impl fmt::Display for Size {
     }
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// A FAT directory date (`day | month << 5 | (year - 1980) << 9`): `8 Nov`, or `8 Nov 2025` outside `this_year`.
 #[derive(Clone, Copy, Debug)]
@@ -341,8 +353,22 @@ mod tests {
 
     #[test]
     fn empty_query_matches_all() {
-        assert_eq!(hit("", "x"), Some(Hit { rank: 0, start: 0, end: 0 }));
-        assert_eq!(hit("   ", "x"), Some(Hit { rank: 0, start: 0, end: 0 }));
+        assert_eq!(
+            hit("", "x"),
+            Some(Hit {
+                rank: 0,
+                start: 0,
+                end: 0
+            })
+        );
+        assert_eq!(
+            hit("   ", "x"),
+            Some(Hit {
+                rank: 0,
+                start: 0,
+                end: 0
+            })
+        );
         assert_eq!(hit("x", ""), None);
     }
 
@@ -351,7 +377,10 @@ mod tests {
         for name in ["Pokémon", "éé", "aé", "Ñandú"] {
             for q in ["e", "é", "n", "o", "a", "u"] {
                 if let Some(h) = hit(q, name) {
-                    assert!(name.is_char_boundary(h.start) && name.is_char_boundary(h.end), "{q} in {name}");
+                    assert!(
+                        name.is_char_boundary(h.start) && name.is_char_boundary(h.end),
+                        "{q} in {name}"
+                    );
                 }
             }
         }
@@ -360,7 +389,13 @@ mod tests {
     #[test]
     fn order_puts_recent_first() {
         let k = |played, rank, name| SortKey { played, rank, name };
-        let mut v = [k(0, 0, "Tetris"), k(500, 2, "Zelda"), k(0, 0, "advance"), k(900, 0, "Mario"), k(0, 1, "Bomber")];
+        let mut v = [
+            k(0, 0, "Tetris"),
+            k(500, 2, "Zelda"),
+            k(0, 0, "advance"),
+            k(900, 0, "Mario"),
+            k(0, 1, "Bomber"),
+        ];
         v.sort_by(order);
         let names: std::vec::Vec<_> = v.iter().map(|x| x.name).collect();
         assert_eq!(names, ["Mario", "Zelda", "advance", "Tetris", "Bomber"]);
