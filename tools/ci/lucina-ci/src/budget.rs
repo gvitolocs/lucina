@@ -12,6 +12,7 @@ use super::{
     MERGE_GATE_BUDGET_STEP_TIMEOUT_S, MERGE_STEP_LIMIT_DEFAULT, MergeCaps, ROLES_STEP_TIMEOUT_S,
     SECRETS_STEP_TIMEOUT_MAX_S, SHELLCHECK_STEP_TIMEOUT_S, SPEC_STEP_TIMEOUT_S,
     TRUST_STEP_TIMEOUT_S, fast, mutants_pre,
+    runner::{KILL_GRACE_S, KILL_SLACK_S},
 };
 use std::collections::BTreeSet;
 
@@ -45,8 +46,8 @@ fn at_gate(name: &str, own: u64) -> u64 {
 ///
 /// Counted: the workspace steps (`fmt`, `clippy`, `unit-tests`) once, the three per-crate steps for each of
 /// `ASSUMED_STANDALONE_CRATES` standalone crates, `diffgate`, `shellcheck`, `actionlint`, `secrets`, `merge-gate-budget`,
-/// `inventory`, `spec`, `roles`, `trust` and `mutants-text` once each, then the queue wait and the margin. Not counted: the proofs
-/// `--proofs` runs (the merge gate does not pass it).
+/// `inventory`, `spec`, `roles`, `trust` and `mutants-text` once each, the kill grace every one of them may run past its limit,
+/// then the queue wait and the margin. Not counted: the proofs `--proofs` runs (the merge gate does not pass it).
 pub fn merge_gate_parts() -> Vec<(String, u64)> {
     let mut owners: BTreeSet<fast::Owner> = BTreeSet::new();
     owners.insert(fast::Owner::Member("budget-member".into()));
@@ -77,6 +78,13 @@ pub fn merge_gate_parts() -> Vec<(String, u64)> {
     ] {
         parts.push((name.to_string(), at_gate(name, own)));
     }
+    // A step that hits its limit ends at the latest at `limit + KILL_GRACE_S + KILL_SLACK_S` (`runner.rs`), so every step may
+    // overshoot the seconds counted for it by that much. The outer limit must hold the overshoot of all of them at once.
+    let steps = parts
+        .iter()
+        .filter(|(n, _)| n != "bq wait allowance" && n != "margin" && n != "kill grace")
+        .count() as u64;
+    parts.push(("kill grace".into(), steps * (KILL_GRACE_S + KILL_SLACK_S)));
     parts.push(("bq wait allowance".into(), BQ_WAIT_ALLOWANCE_S));
     parts.push(("margin".into(), MARGIN_S));
     parts
@@ -268,7 +276,7 @@ mod tests {
     fn a_too_low_limit_in_a_pipeline_file_on_disk_fails() {
         let d = Scratch::new("low");
         let f = d.0.join("pipeline.toml");
-        let real = "[[gate]]\nname = \"fast local check\"\npaths = []\nrun = \"bash scripts/check-fast --base HEAD^1 --merge-gate\"\ntimeout_min = 50\n";
+        let real = "[[gate]]\nname = \"fast local check\"\npaths = []\nrun = \"bash scripts/check-fast --base HEAD^1 --merge-gate\"\ntimeout_min = 55\n";
         if let Some(file) = real_pipeline_opt() {
             let lines: Vec<&str> = file.lines().collect();
             let at = lines
@@ -329,9 +337,11 @@ mod tests {
         assert_eq!(get("roles"), 300);
         assert_eq!(get("trust"), 60);
         assert_eq!(get("mutants-text"), 240);
+        // Every step part above, and only those: 3 workspace steps, 3 for each of the 2 assumed standalone crates, 10 built steps.
+        assert_eq!(get("kill grace"), 19 * 7);
         assert_eq!(get("bq wait allowance"), 300);
         assert_eq!(get("margin"), 300);
-        assert_eq!(merge_gate_worst_case_secs(), 2940);
+        assert_eq!(merge_gate_worst_case_secs(), 3073);
     }
 
     /// A row added to `MERGE_STEP_LIMITS` for a step the budget does not count would be silently left out of the sum.

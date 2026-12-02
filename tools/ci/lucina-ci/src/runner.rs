@@ -221,7 +221,7 @@ const SCOPE_OUR_PREFIX: &str = "lucina-ci-";
 pub const KILL_GRACE_S: u64 = 5;
 /// How long the SIGKILL rounds keep coming after the grace before the step is reported anyway. Nothing is waited on past
 /// this bound: at it the step is reported as past its limit with whatever of it was still there counted in `detail`.
-const KILL_SLACK_S: u64 = 2;
+pub(crate) const KILL_SLACK_S: u64 = 2;
 /// How often the wait loop looks at the step, at its counters and at its clock.
 const TICK: Duration = Duration::from_millis(250);
 
