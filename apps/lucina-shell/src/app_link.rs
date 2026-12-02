@@ -898,7 +898,12 @@ mod sys {
         msg.msg_iovlen = 1;
         if !fds.is_empty() {
             msg.msg_control = ctl.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = space;
+            // `msg_controllen` is `socklen_t` on musl and `size_t` on glibc, so the space is bounded to the narrower of the
+            // two — a `socklen_t` fits either field — and written in the field's own width. A space that does not even fit 32
+            // bits is the same overflow `ctl_space` refuses: a wrapped length is one the kernel reads as a far smaller buffer.
+            let room =
+                u32::try_from(space).map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            msg.msg_controllen = room as _;
             // SAFETY: the control array is `space` bytes, which `CMSG_SPACE` says is room for one header plus exactly these
             // descriptor numbers; `fds` and `iov` outlive the sendmsg below.
             unsafe {
@@ -944,7 +949,12 @@ mod sys {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = ctl.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = space;
+        // The same bound as in `send_raw`, for a field that is `socklen_t` on musl and `size_t` on glibc. A space past even
+        // 32 bits is the same refusal as the one above it, not a length the kernel would take for a smaller buffer than
+        // `ctl` is.
+        let room =
+            u32::try_from(space).map_err(|_| io::Error::other("the control space is too small"))?;
+        msg.msg_controllen = room as _;
         // SAFETY: recvmsg writes into `iov`'s buffer and `ctl`, both alive for the call, and through `msg` reads nothing else.
         let n = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
         let n = if n < 0 {
