@@ -10,8 +10,8 @@
 use super::{
     ACTIONLINT_STEP_TIMEOUT_S, DIFFGATE_STEP_TIMEOUT_S, INVENTORY_STEP_TIMEOUT_S,
     MERGE_GATE_BUDGET_STEP_TIMEOUT_S, MERGE_STEP_LIMIT_DEFAULT, MergeCaps, ROLES_STEP_TIMEOUT_S,
-    SECRETS_STEP_TIMEOUT_S, SHELLCHECK_STEP_TIMEOUT_S, SPEC_STEP_TIMEOUT_S, TRUST_STEP_TIMEOUT_S,
-    fast, mutants_pre,
+    SECRETS_STEP_TIMEOUT_MAX_S, SHELLCHECK_STEP_TIMEOUT_S, SPEC_STEP_TIMEOUT_S,
+    TRUST_STEP_TIMEOUT_S, fast, mutants_pre,
 };
 use std::collections::BTreeSet;
 
@@ -67,7 +67,7 @@ pub fn merge_gate_parts() -> Vec<(String, u64)> {
         ("diffgate", DIFFGATE_STEP_TIMEOUT_S),
         ("shellcheck", SHELLCHECK_STEP_TIMEOUT_S),
         ("actionlint", ACTIONLINT_STEP_TIMEOUT_S),
-        ("secrets", SECRETS_STEP_TIMEOUT_S),
+        ("secrets", SECRETS_STEP_TIMEOUT_MAX_S),
         ("merge-gate-budget", MERGE_GATE_BUDGET_STEP_TIMEOUT_S),
         ("inventory", INVENTORY_STEP_TIMEOUT_S),
         ("spec", SPEC_STEP_TIMEOUT_S),
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(get("diffgate"), 60);
         assert_eq!(get("shellcheck"), 30);
         assert_eq!(get("actionlint"), 30);
-        assert_eq!(get("secrets"), 60);
+        assert_eq!(get("secrets"), 120);
         assert_eq!(get("merge-gate-budget"), 30);
         assert_eq!(get("inventory"), 30);
         assert_eq!(get("spec"), 60);
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(get("mutants-text"), 240);
         assert_eq!(get("bq wait allowance"), 300);
         assert_eq!(get("margin"), 300);
-        assert_eq!(merge_gate_worst_case_secs(), 2880);
+        assert_eq!(merge_gate_worst_case_secs(), 2940);
     }
 
     /// A row added to `MERGE_STEP_LIMITS` for a step the budget does not count would be silently left out of the sum.

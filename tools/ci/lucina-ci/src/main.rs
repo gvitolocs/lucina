@@ -26,6 +26,7 @@ mod killscan;
 mod mutants_pre;
 mod roles;
 mod runner;
+mod secrets_scan;
 mod snapshot;
 mod spec;
 mod srcid;
@@ -1594,7 +1595,9 @@ const MERGE_STEP_LIMIT_DEFAULT: u64 = 180;
 const DIFFGATE_STEP_TIMEOUT_S: u64 = 60;
 const SHELLCHECK_STEP_TIMEOUT_S: u64 = 30;
 const ACTIONLINT_STEP_TIMEOUT_S: u64 = 30;
+/// The `secrets` step is one scan; its timeout grows with the file count (`secrets_scan::timeout_s`) up to the maximum.
 const SECRETS_STEP_TIMEOUT_S: u64 = 60;
+const SECRETS_STEP_TIMEOUT_MAX_S: u64 = 120;
 const INVENTORY_STEP_TIMEOUT_S: u64 = 30;
 const SPEC_STEP_TIMEOUT_S: u64 = 60;
 const ROLES_STEP_TIMEOUT_S: u64 = 300;
@@ -2491,26 +2494,39 @@ fn cmd_check_fast(a: &Args) -> Result<i32, String> {
         )?;
     }
     if tool_exists("gitleaks") {
-        let config = if root.join(".gitleaks.toml").exists() {
-            "--config .gitleaks.toml"
-        } else {
-            ""
-        };
-        let list = existing
+        let list: Vec<String> = existing
             .iter()
             .filter(|p| !p.starts_with("third_party/"))
-            .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
-            .collect::<Vec<_>>()
-            .join(" ");
+            .cloned()
+            .collect();
         if !list.is_empty() {
-            let cmd = format!(
-                "for f in {list}; do gitleaks dir --no-banner --redact {config} \"$f\" || exit 1; done"
-            );
+            let stage_dir = out_dir.join("secrets-scan");
+            let mut staged_files = 0;
+            let cmd = match secrets_scan::stage(&root, &list, &stage_dir) {
+                Err(e) => format!(
+                    "echo {} >&2; exit 1",
+                    shell_quote(&format!("secrets: {e}: refusing, nothing is skipped"))
+                ),
+                Ok(st) => {
+                    staged_files = st.files;
+                    skipped.extend(st.skipped);
+                    let abs = |n: &str| Some(root.join(n)).filter(|p| p.exists());
+                    secrets_scan::command(
+                        &stage_dir,
+                        abs(".gitleaks.toml").as_deref(),
+                        abs(".gitleaksignore").as_deref(),
+                    )
+                }
+            };
             step(
                 "secrets",
                 &cmd,
                 "script",
-                SECRETS_STEP_TIMEOUT_S,
+                secrets_scan::timeout_s(
+                    staged_files,
+                    SECRETS_STEP_TIMEOUT_S,
+                    SECRETS_STEP_TIMEOUT_MAX_S,
+                ),
                 &none,
                 &mut failed,
             )?;
