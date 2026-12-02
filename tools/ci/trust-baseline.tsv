@@ -7,6 +7,7 @@ shipped/fortuna-voice/rules	solver	7
 shipped/gpui-juno/clip	solver	7
 shipped/lucina-adreno/yuv_rules	solver	1
 shipped/lucina-ax/rules	solver	2
+shipped/lucina-bootinfo/rules	solver	10
 shipped/lucina-crash/layout	solver	11
 shipped/lucina-glass/browser_rules	solver	11
 shipped/lucina-glass/home_rules	solver	5

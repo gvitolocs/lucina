@@ -16,6 +16,7 @@ mutants/juno-audio	juno-audio-voice	mutants	verification/juno-audio/mutants.sh	d
 mutants/juno-audio-ledger	juno-audio-voice	mutants	verification/juno-audio-ledger/mutants.sh	drivers/lucina-audio-ledger/,verification/juno-audio-ledger/,verification/juno-audio-ledger/rules.rs
 mutants/juno-audio-wake	juno-audio-voice	mutants	verification/juno-audio-wake/mutants.sh	drivers/lucina-audio-wake/,verification/juno-audio-wake/,verification/juno-audio-wake/rules.rs
 mutants/juno-ax	juno-input-apps	mutants	verification/juno-ax/mutants.sh	services/lucina-ax/,verification/juno-ax/
+mutants/juno-bootinfo	boot-storage	mutants	verification/juno-bootinfo/mutants.sh	kernel/lucina-bootinfo/,verification/juno-bootinfo/
 mutants/juno-camera	juno-gpu-media	mutants	verification/juno-camera/mutants.sh	drivers/lucina-uvc/,verification/juno-camera/
 mutants/juno-charge	juno-power	mutants	verification/juno-charge/mutants.sh	drivers/lucina-charge/,verification/juno-charge/,verification/juno-charge/rules.rs
 mutants/juno-cpubw	juno-power	mutants	verification/juno-cpubw/mutants.sh	kernel/lucina-cpubw/,verification/juno-cpubw/,verification/juno-cpubw/rules.rs
@@ -82,6 +83,7 @@ shipped/fortuna-voice/rules	fortuna	shipped	boards/fortuna-voice/src/rules.rs	bo
 shipped/lucina-adreno/yuv_rules	juno-gpu-media	shipped	drivers/lucina-adreno/src/yuv_rules.rs	drivers/lucina-adreno/
 shipped/lucina-app-office/member_path	juno-input-apps	shipped	apps/lucina-app-office/src/member_path.rs	apps/lucina-app-office/
 shipped/lucina-ax/rules	juno-input-apps	shipped	services/lucina-ax/src/rules.rs	services/lucina-ax/
+shipped/lucina-bootinfo/rules	boot-storage	shipped	kernel/lucina-bootinfo/src/rules.rs	kernel/lucina-bootinfo/
 shipped/lucina-crash/layout	boot-storage	shipped	kernel/lucina-crash/src/layout.rs	kernel/lucina-crash/
 shipped/lucina-crash/waits	boot-storage	shipped	kernel/lucina-crash/src/waits.rs	kernel/lucina-crash/
 shipped/lucina-events/rules	juno-input-apps	shipped	services/lucina-events/src/rules.rs	services/lucina-events/

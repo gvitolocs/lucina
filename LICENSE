@@ -40,7 +40,7 @@ licence, and nothing here relicenses it:
   (GPL-2.0-only, from arm64 smp_spin_table.c and the simple-framebuffer binding of Linux; follows m1n1 behaviour, nothing copied), fortuna/sim and office/engine (AGPL).
   A program built from such a file is itself bound by that licence.
 - Crates under the Mozilla Public License 2.0, as the Asterinas code they extend or the code they were written beside:
-  drivers/lucina-audio-ledger, drivers/lucina-audio-wake, drivers/lucina-charge, kernel/lucina-cpufreq, kernel/lucina-crash,
+  drivers/lucina-audio-ledger, drivers/lucina-audio-wake, kernel/lucina-bootinfo, drivers/lucina-charge, kernel/lucina-cpufreq, kernel/lucina-crash,
   drivers/lucina-gesture, drivers/lucina-i2c-hid, kernel/lucina-idle, kernel/lucina-irqgate, kernel/lucina-kexec, kernel/lucina-ksyms,
   kernel/lucina-ksyms-build, services/lucina-nav, kernel/lucina-power, kernel/lucina-rcu, kernel/lucina-ring, apps/lucina-shell,
   kernel/lucina-sleep, kernel/lucina-spmi, kernel/lucina-standby, crates/lucina-suspend, kernel/lucina-structmap, kernel/lucina-taskcpu and
