@@ -64,6 +64,7 @@
 
 use crate::amend;
 use crate::authorship;
+use crate::gitlist;
 use crate::inventory::{self, Unit};
 use crate::spec::{self, FsTree, GitTree, Tok, Tree, fnv1a, hex};
 use crate::trust;
@@ -3873,6 +3874,30 @@ fn git1(root: &Path, args: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// `git` for a name list: stdout kept as bytes, since `-z` is what keeps a name whole (src/gitlist.rs).
+fn git_z(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let o = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    o.status.success().then_some(o.stdout)
+}
+
+/// The paths changed in the range the check reads: base to HEAD at the gate, base to the working tree otherwise.
+///
+/// `-z`, because a name git prints quoted is not a path anything can open, and a name this command cannot read as text is
+/// a refusal naming it — never a file whose roles were quietly never checked (finding GATE-42).
+fn changed_in_range(root: &Path, base: &str, merge_gate: bool) -> Result<Vec<String>, String> {
+    let args: Vec<&str> = if merge_gate {
+        vec!["diff", "--name-only", "-z", base, "HEAD"]
+    } else {
+        vec!["diff", "--name-only", "-z", base]
+    };
+    let out = git_z(root, &args).unwrap_or_default();
+    gitlist::as_strings(&out, &format!("git {}", args.join(" ")))
+}
+
 fn val(args: &[String], k: &str) -> Option<String> {
     args.iter()
         .position(|a| a == k)
@@ -4739,15 +4764,7 @@ pub fn cmd(args: &[String]) -> Result<i32, String> {
     let exists = |c: &str| commit_exists(&root, c);
     let ancestor = |a: &str, b: &str| is_ancestor_of(&root, a, b);
     // The extractor and the verified files, as changed in the range (base to HEAD at the gate; base to the working tree otherwise).
-    let changed: Vec<String> = if merge_gate {
-        git(&root, &["diff", "--name-only", &base, "HEAD"])
-    } else {
-        git(&root, &["diff", "--name-only", &base])
-    }
-    .unwrap_or_default()
-    .lines()
-    .map(str::to_string)
-    .collect();
+    let changed: Vec<String> = changed_in_range(&root, &base, merge_gate)?;
     let extractor_changed: Vec<String> = changed
         .iter()
         .filter(|c| is_extractor_path(c))
@@ -14600,5 +14617,41 @@ pub fn plain(a: u32,b: u32,   c: u32) -> u32 { let _ = (a,b,c,); if a > b {2} el
             "surface exec_fp {} at both revs; proof_fp {} into {}",
             a.exec, a.proof, b.proof
         );
+    }
+
+    /// Finding GATE-42: the range the check reads is taken with `-z`, so a name git would quote is a file whose roles are
+    /// checked, and a name that is not valid UTF-8 is a refusal naming it instead of a file nobody looked at.
+    #[test]
+    fn the_range_read_holds_quoted_names_and_refuses_a_raw_one() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let r = crate::secrets_scan::Scratch::new("range");
+        let d = &r.0;
+        g(d, &["init", "-q", "-b", "main"]);
+        fs::write(d.join("README"), "one\n").unwrap();
+        let base = commit(d, "base", None);
+        fs::write(d.join("æ.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(d.join("it\"s here.rs"), "pub fn b() {}\n").unwrap();
+        commit(d, "the names git quotes", None);
+        assert_eq!(
+            changed_in_range(d, &base, true).unwrap(),
+            vec!["it\"s here.rs".to_string(), "æ.rs".to_string()]
+        );
+        // the working-tree read, which is the one that is not at the gate
+        fs::write(d.join("æ.rs"), "pub fn a() {}\npub fn c() {}\n").unwrap();
+        assert!(
+            changed_in_range(d, &base, false)
+                .unwrap()
+                .contains(&"æ.rs".to_string())
+        );
+        fs::write(
+            d.join(OsString::from_vec(b"bad\xff.rs".to_vec())),
+            "pub fn d() {}\n",
+        )
+        .unwrap();
+        commit(d, "a name no text holds", None);
+        let e = changed_in_range(d, &base, true).unwrap_err();
+        assert!(e.contains("\"bad\\xFF.rs\""), "{e}");
+        assert!(e.contains("not valid UTF-8"), "{e}");
     }
 }

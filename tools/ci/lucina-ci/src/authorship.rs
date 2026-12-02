@@ -13,11 +13,13 @@
 //! (`neutral: derive-order-only <full hash> <unit>`), because an allowance nobody can list is an allowance nobody audited.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
+use crate::gitlist;
 use crate::roles;
 use crate::spec::fnv1a;
 
@@ -631,6 +633,18 @@ fn git2(root: &Path, args: &[&str]) -> (i32, String, String) {
     }
 }
 
+/// One git call whose stdout is a name list: the bytes are kept, because `-z` names are only bytes (`src/gitlist.rs`).
+fn git2z(root: &Path, args: &[&str]) -> (i32, Vec<u8>, String) {
+    match Command::new("git").args(args).current_dir(root).output() {
+        Ok(o) => (
+            o.status.code().unwrap_or(-1),
+            o.stdout,
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        ),
+        Err(e) => (-1, Vec::new(), e.to_string()),
+    }
+}
+
 fn git_ok(root: &Path, args: &[&str]) -> Option<String> {
     let (st, out, _) = git2(root, args);
     (st == 0).then_some(out)
@@ -912,29 +926,57 @@ pub fn cache_path(root: &Path) -> Option<PathBuf> {
 }
 
 /// The automatic merge of a merge commit: its tree and the paths that conflicted.
-fn auto_merge(root: &Path, parents: &[String]) -> Option<(String, BTreeSet<String>)> {
+///
+/// `-z` throughout, which is the only way git writes a name it would otherwise quote: the tree id is the first record, the
+/// conflicted names follow it, and the list ends at the empty record that opens the messages section. A conflicted name no
+/// text can carry is a refusal naming it, not a path this walk never heard of (finding GATE-42).
+fn auto_merge(
+    root: &Path,
+    parents: &[String],
+) -> Result<Option<(String, BTreeSet<String>)>, String> {
     if parents.len() < 2 {
-        return None;
+        return Ok(None);
     }
-    let (st, out, _) = git2(
+    let (st, out, _) = git2z(
         root,
         &[
             "merge-tree",
             "--write-tree",
             "--name-only",
+            "-z",
             &parents[0],
             &parents[1],
         ],
     );
     if st != 0 && st != 1 {
-        return None;
+        return Ok(None);
     }
-    let mut lines = out.lines();
-    let tree = lines.next()?.trim().to_string();
+    let mut recs = gitlist::records(&out).into_iter();
+    // A tree id is ASCII, so the decode is only how it has always been read; `hex` is what refuses anything else.
+    let Some(t) = recs.next() else {
+        return Ok(None);
+    };
+    let tree = String::from_utf8_lossy(t).trim().to_string();
     if !hex(&tree) {
-        return None;
+        return Ok(None);
     }
-    Some((tree, lines.map(str::to_string).collect()))
+    let mut conf: BTreeSet<String> = BTreeSet::new();
+    let mut raw: Vec<OsString> = Vec::new();
+    for r in recs {
+        if r.is_empty() {
+            break;
+        }
+        match gitlist::name(r) {
+            Ok(n) => {
+                conf.insert(n);
+            }
+            Err(n) => raw.push(n),
+        }
+    }
+    if !raw.is_empty() {
+        return Err(gitlist::not_utf8(&raw, "git merge-tree: a conflicted path"));
+    }
+    Ok(Some((tree, conf)))
 }
 
 fn hex(s: &str) -> bool {
@@ -1145,7 +1187,7 @@ pub fn walk(
         // The automatic merge is the version a merge is compared against. Where it cannot be computed (unrelated histories,
         // a git too old for `merge-tree --write-tree`) the merge is read against every parent, exactly as a conflicted path
         // is: it authors a stream only where its result differs from all of its parents (spec 54, review I3b).
-        let (auto, conf) = match auto_merge(root, &c.parents) {
+        let (auto, conf) = match auto_merge(root, &c.parents)? {
             Some(x) => x,
             None => {
                 w.notes.push(format!(
@@ -1535,6 +1577,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The automatic merge read with `-z` (finding GATE-42): a conflicted name git would otherwise quote arrives as the
+    /// path itself, and a conflicted name that is not valid UTF-8 is a refusal naming it, never a merge read as clean.
+    #[test]
+    fn the_automatic_merge_names_a_quoted_conflict_and_refuses_a_raw_one() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let d = Repo::new("automez");
+        let raw = OsString::from_vec(b"bad\xff.txt".to_vec());
+        let raw = raw.as_os_str();
+        d.write("README", "x\n");
+        d.write("æ.txt", "one\n");
+        fs::write(d.0.join(raw), "one\n").unwrap();
+        d.commit("base", "Claude Sonnet 5.5");
+        d.git(&["branch", "side"]);
+        d.write("æ.txt", "ours\n");
+        let ours = d.commit("ours", "Claude Sonnet 5.5");
+        d.git(&["checkout", "-q", "side"]);
+        d.write("æ.txt", "theirs\n");
+        let theirs = d.commit("theirs", "Claude Opus 5.5");
+        let (tree, conf) = super::auto_merge(&d.0, &[ours.clone(), theirs.clone()])
+            .expect("no refusal here")
+            .expect("the automatic merge of two branches");
+        assert!(super::hex(&tree), "{tree}");
+        assert_eq!(
+            conf,
+            std::collections::BTreeSet::from(["æ.txt".to_string()]),
+            "{conf:?}"
+        );
+        // the same file on the raw name: this walk cannot carry it, and says so instead of merging it
+        d.git(&["checkout", "-q", "main"]);
+        fs::write(d.0.join(raw), "ours too\n").unwrap();
+        let ours = d.commit("ours of the raw name", "Claude Sonnet 5.5");
+        d.git(&["checkout", "-q", "side"]);
+        fs::write(d.0.join(raw), "theirs too\n").unwrap();
+        let theirs = d.commit("theirs of the raw name", "Claude Opus 5.5");
+        let e = super::auto_merge(&d.0, &[ours, theirs]).unwrap_err();
+        assert!(e.contains("\"bad\\xFF.txt\""), "{e}");
+        assert!(e.contains("not valid UTF-8"), "{e}");
     }
 
     /// One unit, whose code is Sonnet's: `lb` is the lower bound of the walk, `base` the commit that wrote the unit.

@@ -9,6 +9,7 @@
 //! directory (a submodule entry in the changed list) is scanned recursively; it is staged as a directory, its files copied
 //! and its links recreated. Files are copied, never hard-linked: the stage is never a second name for a file of the checkout.
 
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,18 @@ impl PartialEq<usize> for Staged {
     }
 }
 
+impl Staged {
+    /// What two lists put into the same stage amount to: one count of what is in it, one report of what is not.
+    pub fn joined(self, other: Staged) -> Staged {
+        let mut skipped = self.skipped;
+        skipped.extend(other.skipped);
+        Staged {
+            files: self.files + other.files,
+            skipped,
+        }
+    }
+}
+
 /// Stages every path of `files` (repo-relative, under `root`) into the empty or absent directory `stage`. A path that cannot
 /// be staged is an error naming it, with one exception: a path with a link among its ancestors under `root` is not part of the
 /// tree git commits (git tracks nothing beyond a link), so it is not staged and `Staged::skipped` names it, for the caller to
@@ -46,11 +59,26 @@ impl PartialEq<usize> for Staged {
 /// file (`create_new`), and an entry the stage already holds as the same kind (a directory over a directory, the same file or
 /// link again) is left as it is.
 pub fn stage(root: &Path, files: &[String], stage: &Path) -> Result<Staged, String> {
+    stage_each(root, files.iter().map(Path::new), stage)
+}
+
+/// `stage` for the names no `String` can hold, carried as the bytes git reported them (finding GATE-42): the very same
+/// checks into the very same stage, each name reported escaped, because that is the only way to write it in a message.
+pub fn stage_raw(root: &Path, raw: &[OsString], stage: &Path) -> Result<Staged, String> {
+    stage_each(root, raw.iter().map(Path::new), stage)
+}
+
+/// The checks and the copying, for paths of either kind: `rel` is how a path is named in a message.
+fn stage_each<'p>(
+    root: &Path,
+    paths: impl Iterator<Item = &'p Path>,
+    stage: &Path,
+) -> Result<Staged, String> {
     fs::create_dir_all(stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let mut staged = Staged::default();
-    for rel in files {
-        let path = Path::new(rel);
-        if rel.is_empty()
+    for path in paths {
+        let rel = crate::gitlist::show(path.as_os_str());
+        if path.as_os_str().is_empty()
             || path.is_absolute()
             || path
                 .components()
@@ -60,15 +88,16 @@ pub fn stage(root: &Path, files: &[String], stage: &Path) -> Result<Staged, Stri
         }
         if let Some(link) = link_ancestor(root, path) {
             staged.skipped.push(format!(
-                "secrets: {rel}: under the link {}, not part of the tree git commits; not scanned",
-                link.display()
+                "secrets: {}: under the link {}, not part of the tree git commits; not scanned",
+                rel,
+                crate::gitlist::show(link.as_os_str())
             ));
             continue;
         }
         if path.components().any(|c| c.as_os_str() == ".git") {
             continue;
         }
-        put(&root.join(path), stage, path, rel, &mut staged.files)?;
+        put(&root.join(path), stage, path, &rel, &mut staged.files)?;
     }
     Ok(staged)
 }
@@ -146,7 +175,7 @@ fn put(src: &Path, stage: &Path, rel: &Path, shown: &str, count: &mut usize) -> 
             if name == ".git" {
                 continue;
             }
-            let child = format!("{shown}/{}", name.to_string_lossy());
+            let child = format!("{shown}/{}", crate::gitlist::show(&name));
             put(&e.path(), stage, &rel.join(&name), &child, count)?;
         }
         Ok(())
@@ -493,5 +522,47 @@ mod tests {
         assert!(e.contains("gone/missing.txt"), "{e}");
         let e = stage(&root.0, &["../escape".into()], &st.0.join("t")).unwrap_err();
         assert!(e.contains("../escape"), "{e}");
+    }
+
+    /// Finding GATE-42: a name no `String` can hold reaches the scan by its bytes, and every check of `stage` holds for it
+    /// — the copy, the link that is no part of the tree, the path that leaves the repository — each one named escaped.
+    #[test]
+    fn a_name_that_is_not_utf8_is_staged_and_reported_by_its_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = |b: &[u8]| OsString::from_vec(b.to_vec());
+        let root = Scratch::new("raw");
+        fs::write(root.0.join(bytes(b"bad\xff.txt")), "raw name\n").unwrap();
+        let st = Scratch::new("raw-stage");
+        let dir = st.0.join("s");
+        let s = stage_raw(&root.0, &[bytes(b"bad\xff.txt")], &dir).unwrap();
+        assert_eq!(s.files, 1);
+        assert_eq!(s.skipped, Vec::<String>::new());
+        assert_eq!(
+            fs::read_to_string(dir.join(bytes(b"bad\xff.txt"))).unwrap(),
+            "raw name\n"
+        );
+        // an ancestor that is a link: reported, not staged, and nothing written through the link
+        let outside = Scratch::new("raw-outside");
+        fs::write(outside.0.join("in.txt"), "in\n").unwrap();
+        symlink(&outside.0, root.0.join(bytes(b"dir\xff"))).unwrap();
+        let s = stage_raw(&root.0, &[bytes(b"dir\xff/in.txt")], &dir).unwrap();
+        assert_eq!(s.files, 0);
+        assert_eq!(s.skipped.len(), 1, "{:?}", s.skipped);
+        assert!(
+            s.skipped[0].starts_with("secrets: \"dir\\xFF/in.txt\": under the link \"dir\\xFF\","),
+            "{:?}",
+            s.skipped
+        );
+        assert!(s.skipped[0].ends_with("not scanned"), "{:?}", s.skipped);
+        // out of the repository, in either direction: a refusal that names the bytes
+        let e = stage_raw(&root.0, &[bytes(b"/abs\xff.txt")], &dir).unwrap_err();
+        assert!(e.contains("\"/abs\\xFF.txt\""), "{e}");
+        let e = stage_raw(&root.0, &[bytes(b"../\xffescape")], &dir).unwrap_err();
+        assert!(e.contains("\"../\\xFFescape\""), "{e}");
+        assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
+        assert!(
+            bytes(b"bad\xff.txt").as_os_str().as_bytes().contains(&0xff),
+            "the fixture is not a name that is not UTF-8"
+        );
     }
 }

@@ -21,6 +21,7 @@ mod authorship;
 mod budget;
 mod coverage;
 mod fast;
+mod gitlist;
 mod inventory;
 mod killscan;
 mod mutants_pre;
@@ -39,6 +40,7 @@ mod verdict;
 use inventory::Unit;
 use runner::Spec;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -214,19 +216,25 @@ fn proof_unit(units: &[Unit], branch: &str) -> Option<Vec<Unit>> {
         .map(|u| vec![u.clone()])
 }
 
-fn changed_between(root: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
+/// `git` for a name list: stdout kept as bytes, since `-z` is what keeps a name whole (src/gitlist.rs).
+fn git_z(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let o = Command::new("git")
-        .args(["diff", "--name-only", a, b])
+        .args(args)
         .current_dir(root)
         .output()
         .map_err(|e| e.to_string())?;
     if !o.status.success() {
-        return Err(format!("git diff {a} {b} failed"));
+        return Err(format!("git {} failed", args.join(" ")));
     }
-    Ok(String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect())
+    Ok(o.stdout)
+}
+
+/// The paths that differ between `a` and `b`, for a command that reads only paths that are valid UTF-8: `-z` so a name
+/// holding a quote, a non-ASCII byte or a control character is the path and not git's quoted text, and a name the command
+/// cannot carry is a refusal naming it (finding GATE-42).
+fn changed_between(root: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
+    let out = git_z(root, &["diff", "--name-only", "-z", a, b])?;
+    gitlist::as_strings(&out, &format!("git diff {a} {b}"))
 }
 
 fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
@@ -238,6 +246,29 @@ fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
     o.status
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// What `check-fast` reads: every path changed between `base` and the working tree, and the untracked ones. Each list is
+/// git's `-z` output, so a name holding a quote, a non-ASCII byte or a control character reaches the steps as a real path
+/// instead of as quoted text nothing can open (finding GATE-42). A name that is not valid UTF-8 comes back as bytes, which
+/// only the secret scan can read; the caller reports it as skipped for every other step.
+fn changed_files(root: &Path, base: &str) -> Result<(Vec<String>, Vec<OsString>), String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut raw: BTreeSet<OsString> = BTreeSet::new();
+    let (u, r) = gitlist::split(&git_z(root, &["diff", "--name-only", "-z", base, "HEAD"])?);
+    names.extend(u);
+    raw.extend(r);
+    // The working tree and the untracked files, as before: a git that cannot answer adds nothing to the list.
+    for args in [
+        &["diff", "--name-only", "-z", "HEAD"][..],
+        &["ls-files", "-z", "-o", "--exclude-standard"][..],
+    ] {
+        let out = git_z(root, args).unwrap_or_default();
+        let (u, r) = gitlist::split(&out);
+        names.extend(u);
+        raw.extend(r);
+    }
+    Ok((names.into_iter().collect(), raw.into_iter().collect()))
 }
 
 /// `mutants-precheck [--base REF] [--unit NAME] [--all] [--root DIR] [--merge-gate] [--quiet] [--verbose]`: see src/mutants_pre.rs.
@@ -258,21 +289,15 @@ fn cmd_mutants_precheck(a: &Args) -> Result<i32, String> {
             .ok_or("give --base REF, --unit NAME or --all")?;
         let base = merge_base(&root, &base_ref, "HEAD")
             .ok_or_else(|| format!("no merge base with {base_ref}"))?;
-        let mut set: BTreeSet<String> =
-            changed_between(&root, &base, "HEAD")?.into_iter().collect();
-        for args in [
-            &["diff", "--name-only", "HEAD"][..],
-            &["ls-files", "-o", "--exclude-standard"][..],
-        ] {
-            if let Ok(o) = Command::new("git").args(args).current_dir(&root).output() {
-                set.extend(
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .map(str::to_string),
-                );
-            }
+        let (names, raw) = changed_files(&root, &base)?;
+        if !raw.is_empty() {
+            // The mutants reader opens paths as text; a name it cannot carry stops the run rather than going unseen.
+            return Err(gitlist::not_utf8(
+                &raw,
+                "mutants-precheck: the changed files",
+            ));
         }
-        changed = set.into_iter().collect();
+        changed = names;
     }
     let picked = mutants_pre::select(&units, &changed, only.as_deref(), all)?;
     mutants_pre::run(
@@ -2312,35 +2337,29 @@ fn cmd_check_fast(a: &Args) -> Result<i32, String> {
     let base_ref = a.val("--base").unwrap_or_else(|| "main".into());
     let base = merge_base(&root, &base_ref, "HEAD")
         .ok_or_else(|| format!("no merge base with {base_ref}"))?;
-    let mut changed: BTreeSet<String> =
-        changed_between(&root, &base, "HEAD")?.into_iter().collect();
-    let git_lines = |args: &[&str]| -> Vec<String> {
-        Command::new("git")
-            .args(args)
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    changed.extend(git_lines(&["diff", "--name-only", "HEAD"]));
-    changed.extend(git_lines(&["ls-files", "-o", "--exclude-standard"]));
+    let (names, raw) = changed_files(&root, &base)?;
+    let changed: BTreeSet<String> = names.into_iter().collect();
+    let raw: BTreeSet<OsString> = raw.into_iter().collect();
     let existing: Vec<String> = changed
         .iter()
         .filter(|p| root.join(p).exists())
         .cloned()
         .collect();
-    if changed.is_empty() {
+    // A name that is not valid UTF-8 is a real path all the same; a step that takes `String` cannot hold it. It goes to the
+    // secret scan as bytes, and the run says so instead of dropping it (finding GATE-42).
+    let raw_existing: Vec<OsString> = raw
+        .iter()
+        .filter(|p| root.join(p).exists())
+        .cloned()
+        .collect();
+    if changed.is_empty() && raw.is_empty() {
         end.done = true;
         println!("check-fast: nothing changed against {base_ref}");
         return Ok(0);
     }
     println!(
         "check-fast: {} changed file(s) against {base_ref}",
-        changed.len()
+        changed.len() + raw.len()
     );
     let b = runner::budget(a.num("--mem-cap-gib", 8)?, None, runner::mem_total()?)?;
     // Where this run lives while it runs: the directory `--out` names for the step reports and the proof json, the copy of
@@ -2493,16 +2512,32 @@ fn cmd_check_fast(a: &Args) -> Result<i32, String> {
             &mut failed,
         )?;
     }
+    // The secret scan is the one step that reads the bytes of a name no `String` can hold, so its report is where such a
+    // name is accounted for: every other step of this run passed it by.
+    for n in &raw_existing {
+        skipped.push(gitlist::only_secrets(n.as_os_str()));
+    }
     if tool_exists("gitleaks") {
         let list: Vec<String> = existing
             .iter()
             .filter(|p| !p.starts_with("third_party/"))
             .cloned()
             .collect();
-        if !list.is_empty() {
+        let raw_list: Vec<OsString> = raw_existing
+            .iter()
+            .filter(|p| !Path::new(p).starts_with("third_party"))
+            .cloned()
+            .collect();
+        if !list.is_empty() || !raw_list.is_empty() {
             let stage_dir = out_dir.join("secrets-scan");
             let mut staged_files = 0;
-            let cmd = match secrets_scan::stage(&root, &list, &stage_dir) {
+            // The two kinds of name fill one stage, and a path either of them cannot put there fails the step: a file
+            // that stands outside the scan is the finding, not a detail to shrug at.
+            let staged = secrets_scan::stage(&root, &list, &stage_dir).and_then(|st| {
+                let bytes = secrets_scan::stage_raw(&root, &raw_list, &stage_dir)?;
+                Ok(st.joined(bytes))
+            });
+            let cmd = match staged {
                 Err(e) => format!(
                     "echo {} >&2; exit 1",
                     shell_quote(&format!("secrets: {e}: refusing, nothing is skipped"))
@@ -3529,5 +3564,174 @@ mod tests {
                 "diffgate waivers: 1 forwarded (skipped-test: {GAL_REASON}), 1 not forwarded (gate-change)"
             )
         );
+    }
+
+    // ---- finding GATE-42: a name git writes quoted is still a path, and the steps must read it
+
+    /// `git` in a throwaway repository: the fixture's own identity, no signing, no hook of the machine it runs on.
+    fn ggit(d: &Path, args: &[&str]) -> String {
+        let o = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=",
+            ])
+            .args(args)
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A GitHub-style token assembled at run time, as the `secrets_scan` fixture does it, so no scan finds a literal in
+    /// this source.
+    fn fake_token() -> String {
+        let tok = ["gh", "p_", "k3Jd8Qm2Zx9Lp4", "Vb7Nc1Rt5Yw6Hs0Fa8GeUi"].concat();
+        format!("token = \"{tok}\"\n")
+    }
+
+    /// A repository under the temp dir holding each name a git name list used to mangle — a quote with a space, a letter
+    /// outside ASCII, and bytes no text can hold — spread over the three lists `changed_files` reads: committed, modified
+    /// in the working tree, untracked. Each file carries a planted token. The directory goes with the guard, panic
+    /// included; the second half of the pair is the commit every change is measured against.
+    fn odd_name_repo(tag: &str) -> (secrets_scan::Scratch, String) {
+        use std::os::unix::ffi::OsStrExt;
+        let r = secrets_scan::Scratch::new(tag);
+        let d = &r.0;
+        ggit(d, &["init", "-q", "-b", "main"]);
+        fs::write(d.join("README"), "nothing changed here\n").unwrap();
+        ggit(d, &["add", "-A"]);
+        ggit(d, &["commit", "-q", "-m", "base"]);
+        let base = ggit(d, &["rev-parse", "HEAD"]);
+        let quoted = "it\"s here.txt";
+        let non_ascii = "æ.txt";
+        fs::write(d.join(quoted), fake_token()).unwrap();
+        fs::write(d.join(non_ascii), fake_token()).unwrap();
+        ggit(d, &["add", "-A"]);
+        ggit(d, &["commit", "-q", "-m", "the names git quotes"]);
+        // the same file, now modified in the working tree: the second list
+        fs::write(d.join(quoted), format!("{}{}", fake_token(), fake_token())).unwrap();
+        // and two untracked files, one of them a name no String can hold: the third list
+        fs::write(
+            d.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")),
+            fake_token(),
+        )
+        .unwrap();
+        fs::write(d.join("untracked \"q uote\".txt"), fake_token()).unwrap();
+        (r, base)
+    }
+
+    /// Finding GATE-42 was a real loss, not a cosmetic one: the same repository read the way this program used to read it
+    /// — git's default quoting, cut on newlines — hands back five names, and not one of them is a file. Every step that
+    /// drops what does not exist therefore saw nothing of these files, the secret scan included.
+    #[test]
+    fn the_old_read_of_the_list_lost_every_name_git_quotes() {
+        let (r, base) = odd_name_repo("gate42-old");
+        let old = |args: &[&str]| -> Vec<String> {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(&r.0)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let mut lost = old(&["diff", "--name-only", &base, "HEAD"]);
+        lost.extend(old(&["diff", "--name-only", "HEAD"]));
+        lost.extend(old(&["ls-files", "-o", "--exclude-standard"]));
+        assert_eq!(lost.len(), 5, "{lost:?}");
+        for n in &lost {
+            assert!(
+                !r.0.join(n).exists(),
+                "{n}: the quoted read found a path, so this fixture no longer shows the bug"
+            );
+        }
+        let (names, raw) = changed_files(&r.0, &base).unwrap();
+        assert_eq!(names.len() + raw.len(), 4, "{names:?} + {raw:?}");
+    }
+
+    #[test]
+    fn every_name_git_writes_quoted_comes_back_as_a_path_that_exists() {
+        let (r, base) = odd_name_repo("gate42-list");
+        let (names, raw) = changed_files(&r.0, &base).unwrap();
+        for want in [
+            "it\"s here.txt",
+            "æ.txt",
+            "untracked \"q uote\".txt",
+            "README", // absent: untouched, and the list is not a list of everything
+        ] {
+            let hit = names.iter().find(|n| n == &want);
+            if want == "README" {
+                assert!(hit.is_none(), "an untouched file is in the changed list");
+                continue;
+            }
+            let n = hit.unwrap_or_else(|| panic!("{want}: missing from {names:?} + {raw:?}"));
+            assert!(!n.starts_with('"'), "{n}: git's quoted text, not a path");
+            assert!(r.0.join(n).exists(), "{n}: no such path");
+        }
+        let raw_bytes: Vec<Vec<u8>> = raw
+            .iter()
+            .map(|n| std::os::unix::ffi::OsStrExt::as_bytes(n.as_os_str()).to_vec())
+            .collect();
+        assert_eq!(
+            raw_bytes,
+            vec![b"bad\xff.txt".to_vec()],
+            "{names:?} + {raw:?}"
+        );
+        assert!(
+            r.0.join(Path::new(&raw[0])).exists(),
+            "the name that is not UTF-8 is a path that exists"
+        );
+    }
+
+    /// The whole point of finding GATE-42: none of these files may stand outside the secret scan.
+    #[test]
+    fn the_secret_scan_reads_each_changed_name_including_the_one_that_is_not_utf8() {
+        if !tool_exists("gitleaks") {
+            println!("skipped: gitleaks is not installed here");
+            return;
+        }
+        let (r, base) = odd_name_repo("gate42-scan");
+        let (names, raw) = changed_files(&r.0, &base).unwrap();
+        let stage = secrets_scan::Scratch::new("gate42-stage");
+        let dir = stage.0.join("secrets-scan");
+        let st = secrets_scan::stage(&r.0, &names, &dir)
+            .unwrap()
+            .joined(secrets_scan::stage_raw(&r.0, &raw, &dir).unwrap());
+        assert_eq!(st.skipped, Vec::<String>::new(), "{:?}", st.skipped);
+        assert_eq!(st.files, 4, "{names:?} + {raw:?}");
+        let o = Command::new("sh")
+            .arg("-c")
+            .arg(secrets_scan::command(&dir, None, None))
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(
+            !o.status.success(),
+            "a planted token slipped through: {text}"
+        );
+        for want in ["it\"s here.txt", "æ.txt", "untracked \"q uote\".txt", "bad"] {
+            assert!(
+                text.contains(want),
+                "{want}: the scan never named it: {text}"
+            );
+        }
     }
 }
