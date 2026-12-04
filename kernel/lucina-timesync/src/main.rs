@@ -12,6 +12,10 @@
 //!
 //! SNTP is not authenticated: someone on the network path can lie about the time, within the floor. Nothing here relies on
 //! the clock for security.
+//!
+//! Before the first answer, the clock is the last time this program saved on `/data/lucina/clock`. Tailscale's login checks
+//! the control server's certificate against the wall clock, and that certificate is not valid in 1970, so a login at the
+//! home screen failed until a server answered. The saved time is only a stand-in: the next answer replaces it.
 
 // Juno with no C library: Eyra is the libc and the program start, in Rust (docs/research/juno-pure-rust.md).
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
@@ -35,6 +39,8 @@ const FLOOR_UNIX: i64 = 1_767_225_600;
 const CEILING_UNIX: i64 = 4_102_444_800;
 const RETRY: Duration = Duration::from_secs(10);
 const RESYNC: Duration = Duration::from_secs(3600);
+/// Last clock this program set. Read once at start, while the kernel is still in 1970, and rewritten after every answer.
+const SAVED_CLOCK: &str = "/data/lucina/clock";
 
 fn now_ns() -> i128 {
     let mut ts = libc::timespec {
@@ -140,6 +146,43 @@ fn gateways() -> Vec<SocketAddr> {
         .collect()
 }
 
+/// A saved clock, if the file holds one believable Unix time and nothing else.
+fn parse_saved(text: &str) -> Option<i64> {
+    let secs: i64 = text.trim().parse().ok()?;
+    (FLOOR_UNIX..CEILING_UNIX).contains(&secs).then_some(secs)
+}
+
+/// Put the clock on the last saved time when it is still in 1970. No file, or a time outside the floor, leaves it.
+fn seed_saved_clock() {
+    if now_ns() / 1_000_000_000 >= i128::from(FLOOR_UNIX) {
+        return;
+    }
+    let Some(secs) = std::fs::read_to_string(SAVED_CLOCK)
+        .ok()
+        .and_then(|text| parse_saved(&text))
+    else {
+        return;
+    };
+    let ts = libc::timespec {
+        tv_sec: secs as _,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec.
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } == 0 {
+        eprintln!("lucina-timesync: clock set from the saved time, {secs}");
+    }
+}
+
+/// Remember the clock that was just set, for the next boot.
+fn remember_clock() {
+    let secs = now_ns() / 1_000_000_000;
+    if !(i128::from(FLOOR_UNIX)..i128::from(CEILING_UNIX)).contains(&secs) {
+        return;
+    }
+    let _ = std::fs::create_dir_all("/data/lucina");
+    let _ = std::fs::write(SAVED_CLOCK, format!("{secs}\n"));
+}
+
 /// One round: the first server that gives a good answer sets the clock.
 fn round(token: u64) -> bool {
     let routes = gateways();
@@ -160,6 +203,7 @@ fn round(token: u64) -> bool {
                         offset / 1_000_000_000
                     );
                     eprint!("{line}");
+                    remember_clock();
                     // In the kernel log too, where the saved log and the other clock's line are. One write is one record.
                     let _ = std::fs::OpenOptions::new()
                         .write(true)
@@ -184,6 +228,7 @@ fn token(n: u64) -> u64 {
 }
 
 fn main() {
+    seed_saved_clock();
     let once = std::env::args().nth(1).as_deref() == Some("--once");
     let mut n = 0;
     loop {
@@ -212,6 +257,15 @@ mod tests {
         a[32..40].copy_from_slice(&t.to_be_bytes());
         a[40..48].copy_from_slice(&t.to_be_bytes());
         a
+    }
+
+    #[test]
+    fn a_saved_clock_is_one_number_inside_the_floor() {
+        assert_eq!(parse_saved("1796375924\n"), Some(1_796_375_924));
+        assert_eq!(parse_saved("  1767225600"), Some(1_767_225_600));
+        assert_eq!(parse_saved("34\n"), None);
+        assert_eq!(parse_saved("not a time"), None);
+        assert_eq!(parse_saved(""), None);
     }
 
     #[test]
