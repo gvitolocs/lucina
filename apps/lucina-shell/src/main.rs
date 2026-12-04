@@ -985,9 +985,10 @@ impl App {
     }
 
     /// Idle standby (`lucina_standby::decide`): after the screen-off minutes the light goes off (the level is kept, nothing is
-    /// blanked, apps keep running, input brings it back); after "Sleep after", with nothing held, the machine sleeps the same way
-    /// as for the lid; after "Standby after", asleep and with nothing held, it goes on to standby (`standby::enter`). All count
-    /// from idle. The screen-off minutes are those for the adapter's state as it is now.
+    /// blanked, apps keep running, input brings it back). On battery, after "Sleep after", with nothing held, the machine sleeps
+    /// the same way as for the lid, and after "Standby after" it goes on to standby (`standby::enter`), which takes Wi-Fi down.
+    /// On the charger neither of those runs: the screen goes off and the machine keeps working. All count from idle. The
+    /// screen-off minutes are those for the adapter's state as it is now.
     fn check_idle(&mut self) {
         let now_us = monotonic_us();
         if let Some(at) = self.audio_hold

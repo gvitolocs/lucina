@@ -306,12 +306,18 @@ impl Backlight {
         self.standby_min = t.standby;
     }
 
-    /// The three timers that count now: the screen-off for the adapter as last read, the sleep, the standby; settled.
+    /// The three timers that count now. The screen-off follows the adapter. On the charger the machine stays
+    /// up: sleep and standby are Never, so Wi-Fi is not taken down. The saved minutes still apply on battery.
     pub fn times(&self) -> lucina_standby::Times {
+        let (sleep, standby) = if self.on_charger {
+            (0, 0)
+        } else {
+            (self.sleep_min, self.standby_min)
+        };
         lucina_standby::settle(lucina_standby::Times {
             off: self.minutes(),
-            sleep: self.sleep_min,
-            standby: self.standby_min,
+            sleep,
+            standby,
         })
     }
 
@@ -403,6 +409,30 @@ mod tests {
         never.step_sleep(false, false);
         assert_eq!(never.sleep_min, 0);
         assert_eq!(never.times().sleep, 0);
+    }
+
+    #[test]
+    fn plugged_in_only_the_screen_goes_off() {
+        let mut b = Backlight::unattached(100, 50, 5, 10);
+        b.on_charger = true;
+        assert_eq!(
+            b.times(),
+            lucina_standby::Times {
+                off: 10,
+                sleep: 0,
+                standby: 0
+            }
+        );
+        // The saved minutes are what counts once the charger goes.
+        b.on_charger = false;
+        assert_eq!(
+            b.times(),
+            lucina_standby::Times {
+                off: 5,
+                sleep: 15,
+                standby: 60
+            }
+        );
     }
 
     #[test]
