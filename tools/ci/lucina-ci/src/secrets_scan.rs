@@ -219,6 +219,99 @@ pub fn command(stage: &Path, config: Option<&Path>, ignore: Option<&Path>) -> St
     c
 }
 
+/// Returns a message when the `[extend]` table of a `.gitleaks.toml` has a `path` whose value is not an absolute path,
+/// or whose value cannot be read (fail closed). The scan runs gitleaks from a staged copy of the changed files, so a
+/// relative extend path would not resolve there.
+pub fn config_problem(toml_text: &str) -> Option<String> {
+    let mut in_extend = false;
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // A table header ends the [extend] section: the name is the text between the
+        // brackets, after any trailing comment, trimmed (`[ extend ]`, `[extend] # c`).
+        if trimmed.starts_with('[') {
+            let inner = strip_trailing_comment(trimmed)
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            in_extend = inner == "extend";
+            continue;
+        }
+        if !in_extend {
+            continue;
+        }
+        // A `path` key: `path`, optional spaces, then `=`. Anything else (e.g. `paths`) is not it.
+        let Some(after_path) = trimmed.strip_prefix("path") else {
+            continue;
+        };
+        let after_path = after_path.trim_start();
+        if !after_path.starts_with('=') {
+            return Some(message(trimmed)); // a `path` key with no value: unreadable, fail closed
+        }
+        let value_part = after_path[1..].trim_start();
+        // Strip trailing comment: the first unquoted '#'.
+        let val_no_comment = strip_trailing_comment(value_part).trim();
+        if val_no_comment.is_empty() {
+            return Some(message(""));
+        }
+        // The value must be a quoted string; anything else is unreadable (fail closed).
+        let quote = val_no_comment.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return Some(message(val_no_comment));
+        }
+        let rest = &val_no_comment[1..];
+        // No closing quote: the value cannot be read (fail closed).
+        let end = match rest.find(quote) {
+            Some(end) => end,
+            None => return Some(message(rest)),
+        };
+        let value = &rest[..end];
+        if !is_absolute(value) {
+            return Some(message(value));
+        }
+    }
+    None
+}
+
+fn message(value: &str) -> String {
+    format!(
+        ".gitleaks.toml: [extend] path = \"{}\" is relative; the secret scan runs gitleaks from a staged copy of \
+         the changed files, so it would not resolve there: make it an absolute path or remove it",
+        value
+    )
+}
+
+/// An absolute path on Unix starts with `/`.
+fn is_absolute(p: &str) -> bool {
+    p.starts_with('/')
+}
+
+/// Remove a trailing `# ...` comment from a TOML value fragment, respecting the first quote character.
+fn strip_trailing_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_str: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match in_str {
+            Some(q) => {
+                if b == q {
+                    in_str = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    in_str = Some(b);
+                } else if b == b'#' {
+                    return &s[..i];
+                }
+            }
+        }
+    }
+    s
+}
+
 /// A unique scratch path for a test, beside the run directories, removed on drop (also on panic).
 #[cfg(test)]
 pub struct Scratch(pub PathBuf);
@@ -564,5 +657,107 @@ mod tests {
             bytes(b"bad\xff.txt").as_os_str().as_bytes().contains(&0xff),
             "the fixture is not a name that is not UTF-8"
         );
+    }
+
+    // --- config_problem tests ---
+
+    #[test]
+    fn config_problem_no_extend_table() {
+        let toml = "[allowlist]\npaths = ['''^evidence/''']\n";
+        assert_eq!(config_problem(toml), None);
+    }
+
+    #[test]
+    fn config_problem_use_default_only() {
+        let toml = "[extend]\nuseDefault = true\n\n[allowlist]\ndescription = \"x\"\n";
+        assert_eq!(config_problem(toml), None);
+    }
+
+    #[test]
+    fn config_problem_relative_path_double_quotes() {
+        let toml = "[extend]\npath = \"./extra.toml\"\nuseDefault = true\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("path = \"./extra.toml\""), "{msg}");
+        assert!(msg.contains("is relative"), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_relative_path_single_quotes() {
+        let toml = "[extend]\npath = 'relative/config.toml'\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("path = \"relative/config.toml\""), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_relative_path_extra_spaces() {
+        let toml = "[extend]\n  path   =    \"./sub/x.toml\"\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("path = \"./sub/x.toml\""), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_absolute_path_is_fine() {
+        let toml = "[extend]\npath = \"/opt/gitleaks/extra.toml\"\nuseDefault = true\n";
+        assert_eq!(config_problem(toml), None);
+    }
+
+    #[test]
+    fn config_problem_path_in_another_table_is_ignored() {
+        let toml = "[extend]\nuseDefault = true\n[allowlist]\npaths = ['''^evidence/''']\n[[rules]]\npath = \"relative.rs\"\n";
+        assert_eq!(config_problem(toml), None);
+    }
+
+    #[test]
+    fn config_problem_commented_out_path_is_ignored() {
+        let toml = "[extend]\n# path = \"x.toml\"\nuseDefault = true\n";
+        assert_eq!(config_problem(toml), None);
+    }
+
+    #[test]
+    fn config_problem_unreadable_value_is_flagged() {
+        let toml = "[extend]\npath =\nuseDefault = true\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("is relative"), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_unterminated_quote_is_flagged() {
+        let toml = "[extend]\npath = \"./never-closed.toml\nuseDefault = true\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("is relative"), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_path_without_equals_is_flagged() {
+        let toml = "[extend]\npath\nuseDefault = true\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("is relative"), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_spaced_header_is_recognised() {
+        let toml = "[ extend ]\npath = \"./x.toml\"\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("path = \"./x.toml\""), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_header_with_trailing_comment_is_recognised() {
+        let toml = "[extend] # the extend table\npath = 'y.toml'\n";
+        let msg = config_problem(toml).unwrap();
+        assert!(msg.contains("path = \"y.toml\""), "{msg}");
+    }
+
+    #[test]
+    fn config_problem_real_repo_config_has_no_problem() {
+        // CARGO_MANIFEST_DIR is tools/ci/lucina-ci; three levels up is the repo root.
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .unwrap();
+        let toml = fs::read_to_string(root.join(".gitleaks.toml")).unwrap();
+        assert_eq!(config_problem(&toml), None);
     }
 }

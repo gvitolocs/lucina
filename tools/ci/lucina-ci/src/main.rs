@@ -2546,11 +2546,22 @@ fn cmd_check_fast(a: &Args) -> Result<i32, String> {
                     staged_files = st.files;
                     skipped.extend(st.skipped);
                     let abs = |n: &str| Some(root.join(n)).filter(|p| p.exists());
-                    secrets_scan::command(
-                        &stage_dir,
-                        abs(".gitleaks.toml").as_deref(),
-                        abs(".gitleaksignore").as_deref(),
-                    )
+                    let cfg_path = abs(".gitleaks.toml");
+                    let problem =
+                        cfg_path
+                            .as_ref()
+                            .and_then(|cfg| match std::fs::read_to_string(cfg) {
+                                Err(e) => Some(format!("secrets: cannot read .gitleaks.toml: {e}")),
+                                Ok(text) => secrets_scan::config_problem(&text),
+                            });
+                    match problem {
+                        Some(msg) => format!("echo {} >&2; exit 1", shell_quote(&msg)),
+                        None => secrets_scan::command(
+                            &stage_dir,
+                            cfg_path.as_deref(),
+                            abs(".gitleaksignore").as_deref(),
+                        ),
+                    }
                 }
             };
             step(

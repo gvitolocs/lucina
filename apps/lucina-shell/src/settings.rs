@@ -364,7 +364,6 @@ pub fn screen_rows(b: &Backlight) -> Rows {
         ),
         row("Sleep after", backlight::choice_text(b.sleep_min)),
         row("Standby after", backlight::choice_text(b.standby_min)),
-        row("While plugged in", "screen off only; stays awake"),
         row(
             "Screen kept on by",
             b.held_by.clone().unwrap_or_else(|| "nothing".into()),
@@ -482,9 +481,8 @@ mod tests {
         assert_eq!(power[2], row("Screen off on the charger", "Never"));
         assert_eq!(power[3], row("Sleep after", "15 minutes"));
         assert_eq!(power[4], row("Standby after", "1 hour"));
-        assert_eq!(power[5], row("While plugged in", "screen off only; stays awake"));
-        assert_eq!(power[6], row("Screen kept on by", "nothing"));
-        assert_eq!(power[7].0, "Power button");
+        assert_eq!(power[5], row("Screen kept on by", "nothing"));
+        assert_eq!(power[6].0, "Power button");
         // Without a device the page is as it was.
         let p = page(&d, 1.0, &[], "UTC", &n, None, None);
         assert_eq!(p.adjustable, None);
