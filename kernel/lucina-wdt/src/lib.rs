@@ -159,6 +159,10 @@ impl Lockup {
 /// The promise of a program that opened `/dev/watchdog`: to write to it in time. Times are in milliseconds. The kernel asks
 /// [`UserPromise::expired`] regularly and pets the hardware meanwhile, since the hardware's own limit is much shorter than a
 /// program's.
+///
+/// The promise may be *held*: the suspend framework takes it over for the length of a sleep, since the freezer parks the
+/// program at the entry and nothing of the program's may count against it while the machine sleeps. That is
+/// `docs/spec/sleep-promise.md` S3-S5, and [`UserPromise::hold`] / [`UserPromise::release`] are its calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UserPromise {
     timeout_ms: u64,
@@ -167,6 +171,8 @@ pub struct UserPromise {
     armed: bool,
     magic_seen: bool,
     last_ping_ms: u64,
+    /// The suspend framework owns the promise: published as asleep, not claimed back yet.
+    held: bool,
 }
 
 /// `/dev/watchdog` is open already.
@@ -183,6 +189,7 @@ impl UserPromise {
             armed: false,
             magic_seen: false,
             last_ping_ms: 0,
+            held: false,
         }
     }
 
@@ -228,9 +235,33 @@ impl UserPromise {
         (self.timeout_ms / 1000) as u32
     }
 
-    /// Whether the promise was broken.
+    /// The suspend framework takes the promise over, for the length of one sleep (S3). It says nothing about the
+    /// promise itself: an unarmed promise holds a flag and nothing else, and a promise that was already pinged keeps
+    /// that ping.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
+    /// The way back claims the promise again: the hold ends and the program has a full timeout from `now_ms` (S5). A
+    /// release with no hold is a ping, which is what a claim of a sleep that never published would be.
+    pub fn release(&mut self, now_ms: u64) {
+        self.held = false;
+        self.last_ping_ms = now_ms;
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// When the promise was last kept, for the age the crash message gives (S11).
+    pub fn last_ping_ms(&self) -> u64 {
+        self.last_ping_ms
+    }
+
+    /// Whether the promise was broken. Never while the framework holds it: the program is parked for the sleep and
+    /// will have its turn again at the claim (S4).
     pub fn expired(&self, now_ms: u64) -> bool {
-        self.armed && now_ms.saturating_sub(self.last_ping_ms) > self.timeout_ms
+        !self.held && self.armed && now_ms.saturating_sub(self.last_ping_ms) > self.timeout_ms
     }
 }
 
@@ -500,5 +531,76 @@ mod tests {
         assert!(p.expired(64_001));
         p.set_timeout(0, 64_001);
         assert_eq!(p.timeout_s(), 1);
+    }
+
+    /// S4: while the framework holds the promise no clock reads as broken, because the program is parked for the sleep.
+    /// Nothing else changes: not the limit, not the last ping, and the hardware watchdog is not this promise's.
+    #[test]
+    fn a_held_promise_never_expires() {
+        let mut p = UserPromise::new();
+        p.open(0).unwrap();
+        assert!(!p.is_held());
+        p.hold();
+        assert!(p.is_held());
+        for now in [60_001, 3_600_000, u64::MAX / 2, u64::MAX] {
+            assert!(!p.expired(now), "held, judged at {now}");
+        }
+        assert_eq!(p.timeout_s(), UserPromise::DEFAULT_TIMEOUT_S);
+        assert_eq!(p.last_ping_ms(), 0);
+    }
+
+    /// S5: the claim gives the program a whole timeout from the claim, so that the way back and its first pet fit in it.
+    #[test]
+    fn a_release_pings_and_starts_the_timeout_again() {
+        let mut p = UserPromise::new();
+        p.open(0).unwrap();
+        p.hold();
+        p.release(200_000);
+        assert!(!p.is_held());
+        assert_eq!(p.last_ping_ms(), 200_000);
+        assert!(!p.expired(260_000));
+        assert!(p.expired(260_001));
+    }
+
+    /// I2: the publication holds the promise whether or not a program ever armed it.
+    #[test]
+    fn a_hold_on_an_unarmed_promise_changes_nothing_expired_can_see() {
+        let mut p = UserPromise::new();
+        p.hold();
+        assert!(p.is_held());
+        assert!(!p.expired(u64::MAX));
+        p.release(10);
+        assert!(!p.expired(u64::MAX), "there is still no promise to break");
+    }
+
+    /// S4: a pet, a ping or a new limit during the sleep updates the promise and leaves it held. Only the claim ends it.
+    #[test]
+    fn a_write_while_held_keeps_the_hold() {
+        let mut p = UserPromise::new();
+        p.open(0).unwrap();
+        p.hold();
+        p.write(b".", 90_000);
+        p.ping(91_000);
+        p.set_timeout(30, 92_000);
+        assert!(p.is_held(), "the program did not take the promise back");
+        assert_eq!(p.timeout_s(), 30);
+        assert_eq!(p.last_ping_ms(), 92_000);
+        assert!(!p.expired(u64::MAX));
+        p.release(93_000);
+        assert!(!p.expired(123_000));
+        assert!(p.expired(123_001));
+    }
+
+    /// The claim of an attempt that never published: there is no hold to end, so it is a ping.
+    #[test]
+    fn a_release_without_a_hold_is_a_ping() {
+        let mut p = UserPromise::new();
+        p.open(0).unwrap();
+        p.write(b".", 10);
+        assert!(!p.is_held());
+        p.release(50_000);
+        assert_eq!(p.last_ping_ms(), 50_000);
+        assert!(!p.expired(110_000));
+        assert!(p.expired(110_001));
     }
 }
