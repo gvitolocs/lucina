@@ -10,6 +10,8 @@
 //! {"op":"notices"}                       {"ok":true,"notice":"…"|null,"system":"…"|null}
 //! {"op":"inhibit","what":"sleep"|"idle","who":"…","why":"…"}  {"ok":true,"id":N}, then the connection stays open: the hold lasts until it closes
 //! {"op":"holds"}  {"ok":true, …the shell's own holds…, "inhibitors":[{"id","what","who","why","for_s"}]}
+//! {"op":"power"}  {"ok":true,"version","saved","effective","text"}  the power settings
+//! {"op":"power","set":{"sleep_after":0,"awake_on_charger":true,…}}  the same, after the write
 //! ```
 //!
 //! Everything is non-blocking and read inside the shell's own poll loop: nothing here waits, and nothing touches the UI from
@@ -69,6 +71,10 @@ pub enum Request {
         why: String,
     },
     Holds,
+    /// Read the power settings, or write the fields in `set`.
+    Power {
+        set: Option<crate::power::Change>,
+    },
 }
 
 fn text_field(v: &Value, key: &str, max: usize) -> Result<String, String> {
@@ -171,6 +177,14 @@ pub fn parse(line: &str) -> Result<Request, String> {
             })
         }
         Some("holds") => Ok(Request::Holds),
+        Some("power") => {
+            let set = match &v["set"] {
+                Value::Null => None,
+                Value::Object(_) => Some(crate::power::parse_set(&v["set"])?),
+                _ => return Err("set must be an object".into()),
+            };
+            Ok(Request::Power { set })
+        }
         Some(op) => Err(format!("unknown op {op:?}")),
         None => Err("no op".into()),
     }
@@ -836,6 +850,15 @@ mod tests {
             .is_err()
         );
         assert_eq!(parse(r#"{"op":"holds"}"#), Ok(Request::Holds));
+        assert_eq!(parse(r#"{"op":"power"}"#), Ok(Request::Power { set: None }));
+        let set =
+            parse(r#"{"op":"power","set":{"sleep_after":0,"awake_on_charger":true}}"#).unwrap();
+        let Request::Power { set: Some(change) } = set else {
+            panic!("power set");
+        };
+        assert_eq!(change.sleep_after, Some(0));
+        assert_eq!(change.awake_on_charger, Some(true));
+        assert!(parse(r#"{"op":"power","set":{"lid":1}}"#).is_err());
     }
 
     /// Pumps until `s` has a whole reply line (at most 2 s), and returns it as JSON.

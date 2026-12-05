@@ -44,6 +44,7 @@ mod gesture_feed;
 mod home_cache;
 mod home_feed;
 mod net;
+mod power;
 mod power_watch;
 mod pressure_watch;
 mod pty;
@@ -274,7 +275,7 @@ struct App {
     /// The screen is off: the power button asked for it. Only the power button counts then.
     asleep: bool,
     /// The backlight class device, when the kernel has one: brightness, and the screen going dark after idling.
-    backlight: Option<backlight::Backlight>,
+    pub(crate) backlight: Option<backlight::Backlight>,
     /// When the last input event of any kind was read, on CLOCK_MONOTONIC: the idle timer counts from it.
     last_input_us: i64,
     /// When the last screen hold ended, on CLOCK_MONOTONIC: the idle timer counts from it too.
@@ -863,6 +864,7 @@ impl App {
                 1 | 2 => b.step_minutes(i == 2, up),
                 // "Sleep after" and "Standby after": a standby before the sleep moves with it (`lucina_standby::settle`).
                 3 | 4 => b.step_sleep(i == 4, up),
+                5 => b.step_awake(up),
                 _ => return,
             }
             self.refresh_screen_rows();
@@ -921,7 +923,7 @@ impl App {
     }
 
     /// The light's rows again, in place: cheaper than reading the whole page, so a held key does not read the disks.
-    fn refresh_screen_rows(&mut self) {
+    pub(crate) fn refresh_screen_rows(&mut self) {
         let (Some(b), Some((s, n))) = (self.backlight.as_ref(), self.settings.adjustable) else {
             return;
         };
@@ -987,8 +989,9 @@ impl App {
     /// Idle standby (`lucina_standby::decide`): after the screen-off minutes the light goes off (the level is kept, nothing is
     /// blanked, apps keep running, input brings it back). On battery, after "Sleep after", with nothing held, the machine sleeps
     /// the same way as for the lid, and after "Standby after" it goes on to standby (`standby::enter`), which takes Wi-Fi down.
-    /// On the charger neither of those runs: the screen goes off and the machine keeps working. All count from idle. The
-    /// screen-off minutes are those for the adapter's state as it is now.
+    /// On the charger, when "While plugged in" is "stays awake", neither of those runs: the screen goes off and the
+    /// machine keeps working, so it stays on the network. All count from idle. The screen-off minutes are those for
+    /// the adapter's state as it is now.
     fn check_idle(&mut self) {
         let now_us = monotonic_us();
         if let Some(at) = self.audio_hold
@@ -1519,6 +1522,25 @@ impl App {
                 "front": front
             }),
             Request::Inhibit { .. } => control::refusal("inhibit is answered by the socket"),
+            Request::Power { set } => {
+                let (v, asked) = {
+                    let Some(b) = self.backlight.as_mut() else {
+                        return control::refusal("no power settings: the backlight is not there");
+                    };
+                    let asked = set.as_ref().filter(|c| !c.is_empty()).cloned();
+                    if let Some(change) = &asked
+                        && let Err(why) = b.set_saved(change)
+                    {
+                        return control::refusal(&why);
+                    }
+                    (power::report(b), asked)
+                };
+                if let Some(change) = &asked {
+                    self.log(&format!("power settings: {}", change.describe()));
+                }
+                self.refresh_screen_rows();
+                v
+            }
             Request::Holds => {
                 // Windows' `powercfg /requests`: who keeps what, and when standby acts next by itself (the socket adds the
                 // inhibitors).
@@ -2789,10 +2811,17 @@ impl App {
                     self.log(&format!("status read in {} us", monotonic_us() - started));
                 }
                 if full {
-                    if let Some(b) = self.backlight.as_mut() {
-                        // A level saved on /data comes back once /data has come up.
+                    let pulled = if let Some(b) = self.backlight.as_mut() {
+                        // A level saved on /data comes back once /data has come up. An agent may have
+                        // written the power files since the last read.
                         b.sync();
                         b.read_adapter();
+                        b.pull()
+                    } else {
+                        false
+                    };
+                    if pulled {
+                        self.log("power settings read from disk");
                     }
                     self.refresh_screen_rows();
                     battery_cache = system::battery();

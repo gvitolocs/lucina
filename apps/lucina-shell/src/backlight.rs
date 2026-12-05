@@ -136,6 +136,15 @@ fn read_u32(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// `awake-on-charger`: 1 or 0, and the words an agent may write.
+fn read_flag(path: &Path) -> Option<bool> {
+    match fs::read_to_string(path).ok()?.trim() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub struct Backlight {
     paths: Paths,
     pub max: u32,
@@ -144,9 +153,13 @@ pub struct Backlight {
     pub battery_min: u32,
     pub charger_min: u32,
     /// "Sleep after" and "Standby after" (minutes, 0 Never): the owner's defaults 15 and 60, kept in order by
-    /// `lucina_standby::settle`.
+    /// `lucina_standby::settle`. These are what was saved. On the charger [`Self::times`] may count Never instead,
+    /// when [`Self::awake_on_charger`] says the machine stays up.
     pub sleep_min: u32,
     pub standby_min: u32,
+    /// While the adapter is in: the screen may still go off, and the machine stays awake so it does not leave the
+    /// network. Saved as `awake-on-charger`. The default is on.
+    pub awake_on_charger: bool,
     /// Dark after idling: the next input brings `level` back.
     pub dark: bool,
     /// Who holds the screen on now, for Settings ("Video: playing video").
@@ -172,6 +185,7 @@ impl Backlight {
             charger_min: CHARGER_DEFAULT_MIN,
             sleep_min: lucina_standby::SLEEP_DEFAULT_MIN,
             standby_min: lucina_standby::STANDBY_DEFAULT_MIN,
+            awake_on_charger: true,
             dark: false,
             on_charger: false,
             held_by: None,
@@ -216,7 +230,150 @@ impl Backlight {
         if let Some(m) = read_u32(&dir.join("standby-after")) {
             self.standby_min = m;
         }
+        if let Some(on) = read_flag(&dir.join("awake-on-charger")) {
+            self.awake_on_charger = on;
+        }
         self.settle();
+    }
+
+    /// What an agent wrote in the settings folder since the last read. The shell also writes these files, so a value
+    /// that already matches is left alone. A standby earlier than the sleep is moved to it and saved that way.
+    pub fn pull(&mut self) -> bool {
+        if !self.synced {
+            return false;
+        }
+        let dir = self.paths.settings.clone();
+        let mut changed = false;
+        if let Some(saved) = read_u32(&dir.join("brightness")) {
+            let level = restored_level(saved, self.max);
+            if level != self.level {
+                self.level = level;
+                if !self.dark {
+                    self.write(self.level);
+                }
+                changed = true;
+            }
+        }
+        if let Some(m) = read_u32(&dir.join("screen-off-battery")) {
+            let m = m.min(lucina_standby::MAX_MINUTES);
+            if m != self.battery_min {
+                self.battery_min = m;
+                changed = true;
+            }
+            if read_u32(&dir.join("screen-off-battery")) != Some(m) {
+                self.changed("screen-off-battery", m);
+            }
+        }
+        if let Some(m) = read_u32(&dir.join("screen-off-charger")) {
+            let m = m.min(lucina_standby::MAX_MINUTES);
+            if m != self.charger_min {
+                self.charger_min = m;
+                changed = true;
+            }
+            if read_u32(&dir.join("screen-off-charger")) != Some(m) {
+                self.changed("screen-off-charger", m);
+            }
+        }
+        let mut timers = false;
+        if let Some(m) = read_u32(&dir.join("sleep-after")) {
+            let m = m.min(lucina_standby::MAX_MINUTES);
+            if m != self.sleep_min {
+                self.sleep_min = m;
+                changed = true;
+                timers = true;
+            }
+        }
+        if let Some(m) = read_u32(&dir.join("standby-after")) {
+            let m = m.min(lucina_standby::MAX_MINUTES);
+            if m != self.standby_min {
+                self.standby_min = m;
+                changed = true;
+                timers = true;
+            }
+        }
+        if let Some(on) = read_flag(&dir.join("awake-on-charger")) {
+            if on != self.awake_on_charger {
+                self.awake_on_charger = on;
+                changed = true;
+            }
+        }
+        if timers {
+            self.settle();
+            self.changed("sleep-after", self.sleep_min);
+            self.changed("standby-after", self.standby_min);
+        }
+        changed
+    }
+
+    /// One agent write. Minutes are 0 to [`lucina_standby::MAX_MINUTES`] (0 is Never). A standby earlier than the sleep
+    /// is moved to the sleep and both are saved. Nothing is changed when `change` says no.
+    pub fn set_saved(&mut self, change: &crate::power::Change) -> Result<(), String> {
+        if change.brightness.is_some() && change.brightness_percent.is_some() {
+            return Err("set brightness or brightness_percent".into());
+        }
+        if let Some(level) = change.brightness
+            && (level < 1 || level > self.max)
+        {
+            return Err(format!("brightness is 1 to {}", self.max));
+        }
+        if let Some(pct) = change.brightness_percent
+            && !(1..=100).contains(&pct)
+        {
+            return Err("brightness_percent is 1 to 100".into());
+        }
+        for (name, minutes) in [
+            ("screen_off_battery", change.screen_off_battery),
+            ("screen_off_charger", change.screen_off_charger),
+            ("sleep_after", change.sleep_after),
+            ("standby_after", change.standby_after),
+        ] {
+            if minutes.is_some_and(|m| m > lucina_standby::MAX_MINUTES) {
+                return Err(format!(
+                    "{name} is 0 to {} minutes",
+                    lucina_standby::MAX_MINUTES
+                ));
+            }
+        }
+        if let Some(pct) = change.brightness_percent {
+            let level = (pct * self.max + 50) / 100;
+            self.level = level.clamp(1, self.max.max(1));
+            if !self.dark {
+                self.write(self.level);
+            }
+            self.changed("brightness", self.level);
+        }
+        if let Some(level) = change.brightness {
+            self.level = level;
+            if !self.dark {
+                self.write(self.level);
+            }
+            self.changed("brightness", self.level);
+        }
+        if let Some(m) = change.screen_off_battery {
+            self.battery_min = m;
+            self.changed("screen-off-battery", m);
+        }
+        if let Some(m) = change.screen_off_charger {
+            self.charger_min = m;
+            self.changed("screen-off-charger", m);
+        }
+        if change.sleep_after.is_some() || change.standby_after.is_some() {
+            if let Some(m) = change.sleep_after {
+                self.sleep_min = m;
+            }
+            if let Some(m) = change.standby_after {
+                self.standby_min = m;
+            }
+            self.settle();
+            let (sleep, standby) = (self.sleep_min, self.standby_min);
+            self.changed("sleep-after", sleep);
+            self.changed("standby-after", standby);
+        }
+        if let Some(on) = change.awake_on_charger {
+            self.awake_on_charger = on;
+            self.changed("awake-on-charger", u32::from(on));
+        }
+        Ok(())
     }
 
     fn write(&self, level: u32) -> bool {
@@ -247,6 +404,7 @@ impl Backlight {
         self.save("screen-off-charger", self.charger_min);
         self.save("sleep-after", self.sleep_min);
         self.save("standby-after", self.standby_min);
+        self.save("awake-on-charger", u32::from(self.awake_on_charger));
     }
 
     fn changed(&mut self, name: &str, value: u32) {
@@ -299,17 +457,32 @@ impl Backlight {
         self.changed("standby-after", standby);
     }
 
-    /// The settings in bounds, as `lucina_standby::settle` keeps them.
+    /// Right stays awake on the charger; Left uses the saved sleep and standby there too.
+    pub fn step_awake(&mut self, up: bool) {
+        if up == self.awake_on_charger {
+            return;
+        }
+        self.awake_on_charger = up;
+        self.changed("awake-on-charger", u32::from(up));
+    }
+
+    /// The saved sleep and standby in bounds. This does not look at the charger: the saved minutes stay what they
+    /// are while the machine is plugged in and counting Never.
     fn settle(&mut self) {
-        let t = lucina_standby::settle(self.times());
+        let t = lucina_standby::settle(lucina_standby::Times {
+            off: 0,
+            sleep: self.sleep_min,
+            standby: self.standby_min,
+        });
         self.sleep_min = t.sleep;
         self.standby_min = t.standby;
     }
 
-    /// The three timers that count now. The screen-off follows the adapter. On the charger the machine stays
-    /// up: sleep and standby are Never, so Wi-Fi is not taken down. The saved minutes still apply on battery.
+    /// The three timers that count now. The screen-off follows the adapter. On the charger, when
+    /// [`Self::awake_on_charger`] is set, sleep and standby are Never, so the machine stays on the network. The
+    /// saved minutes still apply on battery, and on the charger when that setting is off.
     pub fn times(&self) -> lucina_standby::Times {
-        let (sleep, standby) = if self.on_charger {
+        let (sleep, standby) = if self.on_charger && self.awake_on_charger {
             (0, 0)
         } else {
             (self.sleep_min, self.standby_min)
@@ -324,6 +497,11 @@ impl Backlight {
     /// Reads the adapter again; missing or unreadable is battery.
     pub fn read_adapter(&mut self) {
         self.on_charger = read_u32(&self.paths.adapter) == Some(1);
+    }
+
+    /// Whether the adapter was in at the last read.
+    pub fn on_charger(&self) -> bool {
+        self.on_charger
     }
 
     /// The timer that counts now, by the adapter as last read.
@@ -368,6 +546,7 @@ impl Backlight {
             charger_min,
             sleep_min: lucina_standby::SLEEP_DEFAULT_MIN,
             standby_min: lucina_standby::STANDBY_DEFAULT_MIN,
+            awake_on_charger: true,
             dark: false,
             on_charger: false,
             held_by: None,
@@ -433,6 +612,43 @@ mod tests {
                 standby: 60
             }
         );
+    }
+
+    #[test]
+    fn plugged_in_does_not_forget_the_saved_timers() {
+        let mut b = Backlight::unattached(100, 50, 5, 10);
+        b.on_charger = true;
+        b.step_sleep(false, true);
+        assert_eq!((b.sleep_min, b.standby_min), (20, 60));
+        assert_eq!(b.times().sleep, 0);
+        b.step_awake(false);
+        assert!(!b.awake_on_charger);
+        assert_eq!(
+            b.times(),
+            lucina_standby::Times {
+                off: 10,
+                sleep: 20,
+                standby: 60
+            }
+        );
+    }
+
+    #[test]
+    fn an_agent_file_is_read_back() {
+        let (_d, p) = fixture("pull");
+        fs::write(&p.data_ready, "").unwrap();
+        fs::create_dir_all(&p.settings).unwrap();
+        let settings = p.settings.clone();
+        let mut b = Backlight::open(p).unwrap();
+        assert!(b.awake_on_charger);
+        fs::write(settings.join("sleep-after"), "0\n").unwrap();
+        fs::write(settings.join("awake-on-charger"), "off\n").unwrap();
+        assert!(b.pull());
+        assert_eq!(b.sleep_min, 0);
+        assert!(!b.awake_on_charger);
+        b.on_charger = true;
+        assert_eq!(b.times().sleep, 0);
+        assert!(!b.pull());
     }
 
     #[test]

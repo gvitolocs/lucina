@@ -11,6 +11,7 @@ use lucina_ax::tree::{self, Builder, Widget};
 use lucina_ax::{Request, Snapshot};
 
 use crate::App;
+use crate::power;
 use crate::ui::{self, View};
 
 pub const SOCKET: &str = "/run/lucina/ax/shell.sock";
@@ -329,6 +330,52 @@ fn run(app: &mut App, d: Do, act: Act) {
     }
 }
 
+fn power_read(app: &App, names: Option<&[String]>, prefix: Option<&str>) -> serde_json::Value {
+    let Some(b) = app.backlight.as_ref() else {
+        return lucina_ax::proto::refusal(
+            "not_supported",
+            "the shell has no backlight, so it has no power settings",
+            None,
+        );
+    };
+    match power::read_params(b, names, prefix) {
+        Ok(v) => v,
+        Err(why) => lucina_ax::proto::refusal("bad_request", &why, None),
+    }
+}
+
+fn power_write(
+    app: &mut App,
+    writes: &[(String, serde_json::Value)],
+    version: &str,
+    cap: &serde_json::Value,
+) -> serde_json::Value {
+    let result = {
+        let Some(b) = app.backlight.as_mut() else {
+            return lucina_ax::proto::refusal(
+                "not_supported",
+                "the shell has no backlight, so it has no power settings",
+                None,
+            );
+        };
+        match power::change_from_writes(b, writes, version, cap) {
+            Err(why) => Err(why),
+            Ok(change) => {
+                let said = change.describe();
+                power::apply(b, &change).map(|v| (v, said))
+            }
+        }
+    };
+    match result {
+        Err(why) => lucina_ax::proto::refusal("refused", &why, None),
+        Ok((v, said)) => {
+            app.log(&format!("power settings: {said}"));
+            app.refresh_screen_rows();
+            v
+        }
+    }
+}
+
 /// One request from Lucina, answered on the shell's own thread.
 pub fn answer(app: &mut App, req: Result<Request, String>) -> serde_json::Value {
     match req {
@@ -376,17 +423,32 @@ pub fn answer(app: &mut App, req: Result<Request, String>) -> serde_json::Value 
                 }
             }
         }
-        // Track B: the shell holds no parameter registry of its own — the row of spaces is published by `lucina-wm` — so the
-        // request is refused rather than dropped.
-        Ok(Request::Params { .. })
-        | Ok(Request::ParamGet { .. })
-        | Ok(Request::ParamSet { .. })
-        | Ok(Request::ParamSetMany { .. })
-        | Ok(Request::ParamWatch { .. }) => lucina_ax::proto::refusal(
+        // The shell's parameters are its power settings. A watch is refused: the shell answers a read, it does not
+        // stream changes on a held connection.
+        Ok(Request::ParamWatch { .. }) => lucina_ax::proto::refusal(
             "not_supported",
-            "the shell offers no parameters of its own",
+            "power settings are read with param_get",
             None,
         ),
+        Ok(Request::Params { prefix }) => power_read(app, None, prefix.as_deref()),
+        Ok(Request::ParamGet { names }) => power_read(app, Some(&names), None),
+        Ok(Request::ParamSet {
+            name,
+            value,
+            version,
+            cap,
+            ..
+        }) => power_write(app, &[(name, value)], &version, &cap),
+        Ok(Request::ParamSetMany {
+            writes,
+            version,
+            cap,
+            ..
+        }) => {
+            let writes: Vec<(String, serde_json::Value)> =
+                writes.into_iter().map(|w| (w.name, w.value)).collect();
+            power_write(app, &writes, &version, &cap)
+        }
         Ok(Request::Find { query, role, limit }) => {
             let (snap, _) = build(app);
             let limit = limit
