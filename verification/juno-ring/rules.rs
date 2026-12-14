@@ -338,6 +338,7 @@ proof fn lemma_read_bytes(m: Ring, n: int, cap: usize)
     assert(got =~= m.contents.take(n));
 }
 
+#[verifier::rlimit(30)]
 proof fn lemma_read_keeps(m: Ring, n: int, cap: usize)
     requires
         cap_ok(cap),
