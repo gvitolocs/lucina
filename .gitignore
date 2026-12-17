@@ -12,3 +12,6 @@ fortuna/container/*.nds
 /minerva/boot/target/
 # Guest-test helpers built for the initramfs (tests/guest/surface-share.sh says how).
 /tests/guest/bin/
+# Host-side scratch from the bring-up sessions: handset kernel logs, ram-cycle captures, ssh host keys. It is
+# device output, not source, and it holds material that never belongs in a repository.
+/install/

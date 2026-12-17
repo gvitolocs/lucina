@@ -11,6 +11,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub const PAGE_SIZE: usize = 4096;
 pub const KERNEL_VBASE: usize = 0xC000_0000;
 pub const LINEAR_SIZE: usize = 512 << 20;
+/// Actual linear map ceiling on starTIM1 (165 MiB RAM + 256 KiB ram_console at 0x0a70_0000).
+pub const STARTIM1_LINEAR_SIZE: usize = 166 << 20;
+const STARTIM1_DRAM: usize = 0x0020_0000;
 /// Uncached pool for device DMA (the EPDC buffers): DRAM + 16 MiB, 16 MiB long (`boot.S`).
 pub const DMA_OFFSET: usize = 16 << 20;
 pub const DMA_SIZE: usize = 16 << 20;
@@ -27,6 +30,7 @@ const L1_COARSE: u32 = 0b01;
 pub const PAGE_NORMAL: u32 = 0x2 | (1 << 2) | (1 << 3) | (0b01 << 4) | (0b001 << 6);
 
 static DRAM_BASE: AtomicUsize = AtomicUsize::new(0);
+static LINEAR_LIMIT: AtomicUsize = AtomicUsize::new(LINEAR_SIZE);
 
 unsafe extern "C" {
     static mut boot_l1: [u32; L1_ENTRIES];
@@ -52,7 +56,8 @@ pub fn virt_to_phys(va: usize) -> usize {
 
 pub fn is_linear(pa: usize, len: usize) -> bool {
     let base = dram_base();
-    pa >= base && len <= LINEAR_SIZE && pa - base <= LINEAR_SIZE - len
+    let limit = LINEAR_LIMIT.load(Ordering::Relaxed);
+    pa >= base && len <= limit && pa - base <= limit - len
 }
 
 pub fn dma_pool() -> (usize, usize) {
@@ -91,6 +96,7 @@ fn write_l1(index: usize, val: u32) {
         core::ptr::write_volatile(p, val);
         clean_dcache_line(p as usize);
     }
+    super::cpu::dsb();
 }
 
 fn read_l1(index: usize) -> u32 {
@@ -122,6 +128,12 @@ pub fn translate(va: usize) -> Option<usize> {
 /// Drop the boot identity map; from here on only the high mappings exist.
 pub fn init(dram: usize) {
     DRAM_BASE.store(dram, Ordering::Relaxed);
+    let limit = if dram == STARTIM1_DRAM {
+        STARTIM1_LINEAR_SIZE
+    } else {
+        LINEAR_SIZE
+    };
+    LINEAR_LIMIT.store(limit, Ordering::Relaxed);
     let first = dram >> 20;
     for i in first..first + IDMAP_MIB {
         write_l1(i, 0);
@@ -148,13 +160,22 @@ pub fn map_page(va: usize, pa: usize, attrs: u32) -> Result<(), MapError> {
     let e1 = read_l1(i1);
     let l2: *mut u32 = match e1 & 0b11 {
         0b00 => {
-            let n = L2_USED.fetch_add(1, Ordering::Relaxed);
-            if n >= 4 {
+            let Ok(n) = L2_USED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < 4).then_some(cur + 1)
+            }) else {
                 return Err(MapError::NoL2Table);
-            }
-            // SAFETY: each pool entry is handed out once (the counter above).
+            };
+            // SAFETY: each pool entry is handed out once (bounded by CAS above) and lives in .bss.
             let t = unsafe { core::ptr::addr_of_mut!(L2_POOL[n]) as *mut u32 };
-            let t_pa = virt_to_phys(t as usize);
+            // Clean all 32 cache lines (1 KiB) of the zeroed L2 table before publishing in L1.
+            let t_va = t as usize;
+            let mut off = 0usize;
+            while off < L2_ENTRIES * 4 {
+                clean_dcache_line(t_va + off);
+                off += 32;
+            }
+            super::cpu::dsb();
+            let t_pa = virt_to_phys(t_va);
             write_l1(i1, (t_pa as u32 & !0x3ff) | L1_COARSE);
             t
         }
@@ -165,7 +186,7 @@ pub fn map_page(va: usize, pa: usize, attrs: u32) -> Result<(), MapError> {
     // SAFETY: i2 < 256 and l2 is a live L2 table from the pool.
     unsafe {
         let p = l2.add(i2);
-        if core::ptr::read_volatile(p) & 0b10 != 0 {
+        if core::ptr::read_volatile(p) & 0b11 != 0 {
             return Err(MapError::AlreadyMapped);
         }
         core::ptr::write_volatile(p, (pa as u32 & !0xfff) | attrs);
@@ -195,9 +216,12 @@ pub fn self_test() -> Result<(), &'static str> {
     if translate(VMALLOC_BASE + 0x123) != Some(pa + 0x123) {
         return Err("L2 translation mismatch");
     }
-    // SAFETY: both addresses map the same 4 KiB frame (VIPT A9 L1: no aliasing for 4 KiB pages).
+    // SAFETY: both addresses map the same 4 KiB frame; clean the written alias line + DSB
+    // so Cortex-A5 VIPT L1 D-caches observe the store through the linear alias too.
     unsafe {
         core::ptr::write_volatile((VMALLOC_BASE + 64) as *mut u32, 0x4c75_6369); // "Luci"
+        clean_dcache_line(VMALLOC_BASE + 64);
+        super::cpu::dsb();
         if core::ptr::read_volatile((lin + 64) as *const u32) != 0x4c75_6369 {
             return Err("alias read-back mismatch");
         }

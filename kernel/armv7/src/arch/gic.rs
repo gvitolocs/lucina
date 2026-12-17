@@ -82,6 +82,10 @@ pub fn disable(irq: u32) {
     dist().write(GICD_ICENABLER + 4 * (irq as usize / 32), 1 << (irq % 32));
 }
 
+pub fn is_initialized() -> bool {
+    DIST.load(Ordering::Relaxed) != 0 && CPUI.load(Ordering::Relaxed) != 0
+}
+
 /// Acknowledge the highest-priority pending interrupt; `SPURIOUS` when there is none.
 pub fn ack() -> u32 {
     cpui().read(GICC_IAR)

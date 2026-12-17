@@ -23,6 +23,11 @@ pub enum BuildError {
     MissingDtb,
     /// `base + offset` does not fit the address field.
     AddressOverflow(&'static str),
+    /// The image is longer than the partition it is meant for (`max_image_bytes`).
+    ImageTooLarge {
+        len: u64,
+        max: u64,
+    },
 }
 
 /// Inputs, named like `mkbootimg`'s arguments. Defaults match `mkbootimg`'s defaults.
@@ -30,6 +35,13 @@ pub enum BuildError {
 pub struct BuildSpec<'a> {
     pub header_version: u32,
     pub page_size: u32,
+    /// Hard ceiling on the produced image, `None` for no ceiling.
+    ///
+    /// Nothing in the format asks for it: a boot image only has to fit the partition it is written to. The
+    /// starTIM1 port needs the check because it flashes into the `recovery` MTD partition — 7,340,032 bytes of
+    /// large-block SLC NAND whose neighbour `flex` holds other firmware (`crates/lucina-mtd`) — so an image that
+    /// runs off the end must never be produced and handed to a flasher. See `docs/research/startim1-bring-up.md`.
+    pub max_image_bytes: Option<u64>,
     pub base: u32,
     pub kernel_offset: u32,
     pub ramdisk_offset: u32,
@@ -52,6 +64,7 @@ impl Default for BuildSpec<'_> {
         Self {
             header_version: 0,
             page_size: 2048,
+            max_image_bytes: None,
             base: 0x1000_0000,
             kernel_offset: 0x0000_8000,
             ramdisk_offset: 0x0100_0000,
@@ -77,6 +90,56 @@ impl BuildSpec<'_> {
             page_size: 4096,
             base: 0,
             ..Self::default()
+        }
+    }
+
+    /// Bytes in the starTIM1 `recovery` MTD partition: 0x700000, 56 erase blocks of 131,072 (`crates/lucina-mtd`).
+    pub const STARTIM1_RECOVERY_BYTES: u64 = 7_340_032;
+
+    /// The starTIM1 (Cellon handset, Qualcomm MSM7627A, Little Kernel): header v0, page size 2048, base at the
+    /// start of DRAM, and the image capped to the `recovery` partition it is flashed into.
+    ///
+    /// The device reports `System RAM = 00200000-0a6fffff` in its own /proc/iomem, so `base` is 0x00200000 and the
+    /// offsets are relative to it the way the vendor's boot image does it. `kernel_offset` 0x8000 is the zImage
+    /// TEXT_OFFSET (`kernel/armv7/src/arch/boot.S` relocates to DRAM + 0x8000, and the load address agrees with
+    /// it); `tags_offset` 0x100 puts the ATAG list at DRAM + 0x100, inside the region boot.S maps for its page
+    /// table and never writes. `ramdisk_offset` is this port's choice, not a value read off the device: +0x04000000
+    /// clears the 16-32 MiB region boot.S carves out non-cacheable for DMA and stays well inside the reported RAM.
+    /// What the vendor bootloader really uses is open question Q-LOAD in `docs/research/startim1-bring-up.md`.
+    pub fn startim1_v0() -> Self {
+        Self {
+            page_size: 2048,
+            base: 0x0020_0000,
+            kernel_offset: 0x0000_8000,
+            ramdisk_offset: 0x0400_0000,
+            tags_offset: 0x0000_0100,
+            max_image_bytes: Some(Self::STARTIM1_RECOVERY_BYTES),
+            ..Self::default()
+        }
+    }
+
+    /// The same partition, for an image that boots a **payload kernel with a ramdisk** — the Phase 1 package.
+    ///
+    /// Only `ramdisk_offset` differs from [`BuildSpec::startim1_v0`], and it differs because the address is no
+    /// longer this port's choice: the stock `recovery` image on this handset says so in its own header. Reading
+    /// it (`lucina-bootimg info firmware/recovery.bin`) gives
+    ///
+    /// ```text
+    /// kernel   3535780 bytes @ file 0x800,   load 0x00208000
+    /// ramdisk   406359 bytes @ file 0x360000, load 0x01300000
+    /// ```
+    ///
+    /// so the vendor's ramdisk sits at base + 0x01100000, and that image is the proof this bootloader and kernel
+    /// pair boots from that address. `startim1_v0` keeps +0x04000000 for the Phase 0 image, whose kernel maps
+    /// 0x01200000..0x02200000 non-cacheable for its USB queue (`kernel/armv7/src/arch/boot.S:42`) and so cannot
+    /// have anything loaded there. LK's own define is `RAMDISK_ADDR = BASE+0x01000000`
+    /// (`target/msm7627a/rules.mk:14`, `docs/research/startim1-usb.md`), 1 MiB below the header's; whether LK
+    /// honours the header or its own define is still open question Q-LOAD, and either way it passes the address
+    /// it used in ATAG_INITRD2, so this port copies the number from an image that demonstrably boots.
+    pub fn startim1_payload_v0() -> Self {
+        Self {
+            ramdisk_offset: 0x0110_0000,
+            ..Self::startim1_v0()
         }
     }
 }
@@ -154,6 +217,14 @@ pub fn build(spec: &BuildSpec<'_>) -> Result<Vec<u8>, BuildError> {
     };
     let layout =
         layout(spec.page_size, &sizes).map_err(|_| BuildError::BadPageSize(spec.page_size))?;
+    if let Some(max) = spec.max_image_bytes
+        && layout.end > max
+    {
+        return Err(BuildError::ImageTooLarge {
+            len: layout.end,
+            max,
+        });
+    }
     let ramdisk_addr = if sizes.ramdisk > 0 {
         addr(spec.base, spec.ramdisk_offset, "ramdisk")?
     } else {
@@ -328,6 +399,147 @@ mod tests {
                 ..BuildSpec::default()
             }),
             Err(BuildError::AddressOverflow("kernel"))
+        );
+    }
+
+    #[test]
+    fn startim1_v0_round_trips_with_its_own_convention() {
+        let kernel: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let ramdisk = vec![3u8; 100];
+        let cmdline = b"lucinaos.board=startim1 console=ttyMSM0";
+        let img = build(&BuildSpec {
+            name: b"startim1",
+            cmdline: &cmdline[..],
+            kernel: &kernel,
+            ramdisk: &ramdisk,
+            ..BuildSpec::startim1_v0()
+        })
+        .unwrap();
+        let p = parse(&img).unwrap();
+        assert_eq!(
+            (p.header.version, p.header.page_size),
+            (0, 2048),
+            "the brief's starTIM1 header: v0 on 2048-byte pages, not surya's 4096"
+        );
+        assert_eq!(p.header.kernel_addr, 0x0020_8000);
+        assert_eq!(p.header.ramdisk_addr, 0x0420_0000);
+        assert_eq!(p.header.tags_addr, 0x0020_0100);
+        assert_eq!(p.header.cmdline, &cmdline[..]);
+        assert_eq!(p.header.name, b"startim1");
+        assert_eq!(p.kernel, &kernel[..]);
+        assert_eq!(p.ramdisk, &ramdisk[..]);
+        // header + 3 kernel pages + 1 ramdisk page.
+        assert_eq!(img.len(), 5 * 2048);
+        assert!((img.len() as u64) <= BuildSpec::STARTIM1_RECOVERY_BYTES);
+        // And every load address inside the RAM the device reports ("System RAM = 00200000-0a6fffff"): below
+        // 0x00200000 the physical memory belongs to the modem-side peripherals, and LK copies blindly.
+        for a in [
+            p.header.kernel_addr as u64,
+            p.header.ramdisk_addr as u64,
+            p.header.tags_addr as u64,
+        ] {
+            assert!(
+                (0x0020_0000..0x0a70_0000).contains(&a),
+                "0x{a:x} is not RAM"
+            );
+        }
+    }
+
+    /// The payload convention, checked against the two numbers that decide Phase 1: the stock recovery's kernel
+    /// is 3,535,780 bytes, and the ramdisk has to fit what is left of the partition. With the vendor's own kernel
+    /// and a 3.7 MiB root in RAM, the image is 3,535 pages — still inside 7,340,032, and `build` refuses it if it
+    /// ever is not.
+    #[test]
+    fn payload_layout_matches_the_stock_recovery_header() {
+        let kernel: Vec<u8> = vec![0u8; 3_535_780];
+        let ramdisk = vec![7u8; 3_700_000];
+        let img = build(&BuildSpec {
+            kernel: &kernel,
+            ramdisk: &ramdisk,
+            ..BuildSpec::startim1_payload_v0()
+        })
+        .unwrap();
+        let p = parse(&img).unwrap();
+        assert_eq!(p.header.kernel_addr, 0x0020_8000);
+        assert_eq!(
+            p.header.ramdisk_addr, 0x0130_0000,
+            "the address the stock recovery image carries, not this port's guess"
+        );
+        assert_eq!(p.header.tags_addr, 0x0020_0100);
+        assert_eq!(p.ramdisk, &ramdisk[..]);
+        assert_eq!(img.len(), 3_535 * 2048);
+        assert!((img.len() as u64) <= BuildSpec::STARTIM1_RECOVERY_BYTES);
+        // One MiB more of root and the same kernel no longer fits: the gate, not a comment, says so.
+        assert!(matches!(
+            build(&BuildSpec {
+                kernel: &kernel,
+                ramdisk: &[0u8; 3_700_000 + 1_048_576],
+                ..BuildSpec::startim1_payload_v0()
+            }),
+            Err(BuildError::ImageTooLarge { .. })
+        ));
+    }
+
+    /// `kernel/armv7/src/arch/boot.S` keeps no board table: it rounds the address it was entered at down to a
+    /// 1 MiB section (`DRAM_MASK`) and calls the result the DRAM base. That is the base only for a spec whose
+    /// kernel lands within one section above its own `base`, which is the invariant this pins. The two sides
+    /// state the addresses separately — `base` + `kernel_offset` here, the mask and `TEXT_OFFSET` there — and
+    /// rounding by 128 MiB instead (what boot.S did) sent the starTIM1's 0x00208000 to 0 and its relocation
+    /// destination to 0x00008000, below the first byte of its RAM.
+    #[test]
+    fn every_convention_loads_where_boot_s_finds_its_base() {
+        const BOOT_S_SECTION_MASK: u32 = 0xFFF0_0000; // boot.S DRAM_MASK
+        const BOOT_S_TEXT_OFFSET: u32 = 0x8000; // boot.S TEXT_OFFSET, the offset it relocates to
+        for (what, spec) in [
+            ("startim1", BuildSpec::startim1_v0()),
+            ("surya", BuildSpec::surya_v0()),
+            ("default", BuildSpec::default()),
+        ] {
+            assert_eq!(
+                spec.kernel_offset, BOOT_S_TEXT_OFFSET,
+                "{what}: boot.S relocates to base + {BOOT_S_TEXT_OFFSET:#06x}, not to this kernel_offset"
+            );
+            let load = spec.base + spec.kernel_offset;
+            assert_eq!(
+                load & BOOT_S_SECTION_MASK,
+                spec.base,
+                "{what}: entered at {load:#010x}, boot.S takes that as its DRAM base, not {:#010x}",
+                spec.base
+            );
+        }
+    }
+
+    #[test]
+    fn the_startim1_size_gate_is_exact() {
+        let max = BuildSpec::STARTIM1_RECOVERY_BYTES;
+        assert_eq!(max % 2048, 0, "recovery is a whole number of pages");
+        // The largest kernel whose image still fills the partition exactly.
+        let fit = vec![0u8; (max - 2048) as usize];
+        let img = build(&BuildSpec {
+            kernel: &fit,
+            ..BuildSpec::startim1_v0()
+        })
+        .unwrap();
+        assert_eq!(img.len() as u64, max);
+        // One byte more costs a whole page, and that page does not fit.
+        let over = vec![0u8; (max - 2048) as usize + 1];
+        assert_eq!(
+            build(&BuildSpec {
+                kernel: &over,
+                ..BuildSpec::startim1_v0()
+            }),
+            Err(BuildError::ImageTooLarge {
+                len: max + 2048,
+                max
+            }),
+        );
+        // The cap belongs to the board, not to the format: uncapped, the same kernel builds.
+        assert!(
+            build(&BuildSpec {
+                kernel: &over,
+                ..BuildSpec::default()
+            })
+            .is_ok()
         );
     }
 

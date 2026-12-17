@@ -1,0 +1,10 @@
+# /etc/profile of the starTIM1 Diana image, read by /bin/sh -l on the console and by lucina-sshd's session.
+# Everything already mounted is mounted by /init (boot/startim1/init.sh); this only makes the shell usable.
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+export PS1='diana:\w\$ '
+[ -t 0 ] && stty sane 2> /dev/null
+
+# Say what this is, so nobody mistakes it for the phone's own system.
+cat /etc/lucina-release 2> /dev/null

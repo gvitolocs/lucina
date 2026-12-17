@@ -6,9 +6,35 @@ version = 4
 name = "lucina-armv7"
 version = "0.1.0"
 dependencies = [
+ "lucina-atag",
  "lucina-fdt",
+ "lucina-hsusb",
+ "lucina-pcomm",
+ "lucina-ramcons",
 ]
+
+[[package]]
+name = "lucina-atag"
+version = "0.1.0"
 
 [[package]]
 name = "lucina-fdt"
 version = "0.1.0"
+
+[[package]]
+name = "lucina-hsusb"
+version = "0.1.0"
+dependencies = [
+ "lucina-pcomm",
+]
+
+[[package]]
+name = "lucina-pcomm"
+version = "0.1.0"
+
+[[package]]
+name = "lucina-ramcons"
+version = "0.1.0"
+dependencies = [
+ "lucina-atag",
+]
