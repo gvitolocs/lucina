@@ -89,7 +89,9 @@ impl Credentials {
         matches!(self.0, CredentialsInner::Open)
     }
 
-    fn pmk(&self, ssid: &[u8]) -> Option<SecretBytes<32>> {
+    /// The PMK these credentials run on: derived from the passphrase, or the PSK itself. The owner may keep it (it is what
+    /// [`Credentials::psk`] takes) so that a rejoin can run after the passphrase was wiped; it is never printed.
+    pub fn pmk(&self, ssid: &[u8]) -> Option<SecretBytes<32>> {
         match &self.0 {
             CredentialsInner::Open => None,
             CredentialsInner::Passphrase(p) => Some(derive_psk(p.expose(), ssid)),
@@ -906,7 +908,11 @@ impl Station {
         match &conn.phase {
             Phase::Auth { deadline, .. } | Phase::Assoc { deadline, .. } => Some(*deadline),
             Phase::Associated { handshake_deadline } => {
-                let handshake = if conn.port_open { None } else { *handshake_deadline };
+                let handshake = if conn.port_open {
+                    None
+                } else {
+                    *handshake_deadline
+                };
                 let probe = if conn.probe_tries > 0 {
                     Some(conn.next_probe)
                 } else if conn.beacon_lost {

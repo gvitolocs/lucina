@@ -26,12 +26,22 @@ fn defaults_are_table_7_37() {
     // QoS (association without a valid set), BE, BK, VI, VO
     assert_eq!(
         wmm_default(true, false),
-        [ac(3, 4, 10, 0), ac(7, 4, 10, 0), ac(2, 3, 4, 94), ac(2, 2, 3, 47)]
+        [
+            ac(3, 4, 10, 0),
+            ac(7, 4, 10, 0),
+            ac(2, 3, 4, 94),
+            ac(2, 2, 3, 47)
+        ]
     );
     // 802.11b: aCWmin 31 and the longer TXOPs
     assert_eq!(
         wmm_default(true, true),
-        [ac(3, 5, 10, 0), ac(7, 5, 10, 0), ac(2, 4, 5, 188), ac(2, 3, 4, 102)]
+        [
+            ac(3, 5, 10, 0),
+            ac(7, 5, 10, 0),
+            ac(2, 4, 5, 188),
+            ac(2, 3, 4, 102)
+        ]
     );
 }
 
@@ -46,7 +56,12 @@ fn use_11b_needs_2ghz_and_nothing_above_11_mbps() {
 
 #[test]
 fn aifs_below_two_becomes_two_and_bad_cw_means_defaults() {
-    let good = [ac(1, 4, 10, 0), ac(0, 4, 10, 0), ac(2, 3, 4, 94), ac(2, 2, 3, 47)];
+    let good = [
+        ac(1, 4, 10, 0),
+        ac(0, 4, 10, 0),
+        ac(2, 3, 4, 94),
+        ac(2, 2, 3, 47),
+    ];
     let v = validate_wmm(&good).unwrap();
     assert_eq!(v[0].aifsn, 2);
     assert_eq!(v[1].aifsn, 2);
@@ -146,7 +161,10 @@ fn beacons_with_a_new_count_send_the_new_set() {
     sta.on_mgmt_rx(&wmm_beacon(0x80, 3, 0x40), -50, FREQ, 7);
     assert!(set_wmm(&drain(&mut sta)).is_empty());
     sta.on_mgmt_rx(&wmm_beacon(0x80, 3, 0x43), -50, FREQ, 8);
-    assert!(set_wmm(&drain(&mut sta)).is_empty(), "same count as the invalid one");
+    assert!(
+        set_wmm(&drain(&mut sta)).is_empty(),
+        "same count as the invalid one"
+    );
     sta.on_mgmt_rx(&wmm_beacon(0x80, 4, 0x43), -50, FREQ, 9);
     assert_eq!(set_wmm(&drain(&mut sta)).len(), 1);
 }

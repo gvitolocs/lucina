@@ -8,8 +8,8 @@ use crate::frame::{
 };
 use crate::ie::{
     AcParams, EID_HT_CAPABILITY, EID_PWR_CAPABILITY, EID_SSID, EID_SUPPORTED_CHANNELS,
-    EID_VHT_CAPABILITY, HT_CAP_SGI_40, HT_CAP_SUP_WIDTH_20_40, HtCaps, HtOperation, SecondaryOffset,
-    VhtCaps, VhtOperation, find, parse_wmm, put_rates, put_wmm_info, rates_of,
+    EID_VHT_CAPABILITY, HT_CAP_SGI_40, HT_CAP_SUP_WIDTH_20_40, HtCaps, HtOperation,
+    SecondaryOffset, VhtCaps, VhtOperation, find, parse_wmm, put_rates, put_wmm_info, rates_of,
 };
 use crate::regulatory::{Band, Regulatory, WORLD_CHANNELS, rule_for_channel, rule_for_freq};
 use crate::scan::{ScanResult, device_rates};
@@ -360,8 +360,18 @@ pub fn wmm_default(qos: bool, use_11b: bool) -> [AcParams; 4] {
     [
         ac(3, cw_min_a, cw_max_a, 0),
         ac(7, cw_min_a, cw_max_a, 0),
-        ac(2, half, cw_min_a, if use_11b { 6016 / 32 } else { 3008 / 32 }),
-        ac(2, quarter, half, if use_11b { 3264 / 32 } else { 1504 / 32 }),
+        ac(
+            2,
+            half,
+            cw_min_a,
+            if use_11b { 6016 / 32 } else { 3008 / 32 },
+        ),
+        ac(
+            2,
+            quarter,
+            half,
+            if use_11b { 3264 / 32 } else { 1504 / 32 },
+        ),
     ]
 }
 
@@ -443,9 +453,8 @@ pub fn peer_info(
     let ht = match (plan.ht.as_ref(), peer_caps) {
         (Some(own), Some(peer)) => {
             let merged = intersect_ht(own, &peer);
-            let bw40 =
-                matches!(plan.width, ChannelWidth::Ht40 | ChannelWidth::Vht80)
-                    && merged.cap_info & HT_CAP_SUP_WIDTH_20_40 != 0;
+            let bw40 = matches!(plan.width, ChannelWidth::Ht40 | ChannelWidth::Vht80)
+                && merged.cap_info & HT_CAP_SUP_WIDTH_20_40 != 0;
             Some(peer_ht(&merged, bw40))
         }
         _ => None,

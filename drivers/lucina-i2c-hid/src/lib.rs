@@ -12,7 +12,9 @@
 //! * [`Device::report_descriptor`], [`Device::read_input`]: the report descriptor and input reports (each starts
 //!   with its own length). [`Device::poll`] reads while the interrupt line is low, as Linux does on its interrupt, and
 //!   every 100 ms too until the line has been seen to move ([`ReadGate`]). Such a read gets idle bytes from some devices
-//!   (the Book Go's keyboard: length 0x8102), so what it cannot use is dropped quietly.
+//!   (the Book Go's keyboard: length 0x8102), so what it cannot use is dropped quietly. [`Device::look`] reads anyway when a
+//!   device has not been heard from for a while, which is how a device that stopped answering its address is found out
+//!   ([`alive`], patch 1412).
 //! * [`KeyboardFormat::parse`] finds the keyboard fields (Usage Page 0x07: modifier bits, key arrays or key bitmaps)
 //!   in a report descriptor, wherever the report ID puts them, and [`Keyboard`] turns reports into key presses and
 //!   releases with Linux key codes (`hid_keyboard[]` of `drivers/hid/hid-input.c`, Linux 7.1). Consumer Control
@@ -482,6 +484,39 @@ impl<B: Bus> Device<B> {
     /// The first read dropped by [`Device::poll`], once.
     pub fn take_first_dropped(&mut self) -> Option<Error<B::Error>> {
         self.first_dropped.take()
+    }
+
+    /// Reads one report although the line is high, because the device has not been heard from for a whole window
+    /// ([`Alive::next`], patch 1412). [`Device::poll`] will not do this read: the line is the device's way of saying it has
+    /// something, and a device with nothing pending answers such a read with idle bytes (`docs/research/gbgo-geni-i2c.md`
+    /// §3.4, where the Book Go's keyboard sends length 0x8102). A look is the exception for a device that has gone quiet, and it
+    /// is the only way to tell the three states apart: a report nobody was told about, a device with nothing to say, and a
+    /// device that no longer acknowledges its address.
+    ///
+    /// A read of an empty queue takes nothing away from the device, and a report found this way is one it is holding anyway:
+    /// reading it is what lets its line go high again. What comes back is handed to `on_report` exactly as [`Device::poll`]
+    /// hands a report over, so the repeat filter of [`ReadGate::fresh`] applies here too.
+    pub fn look(
+        &mut self,
+        buf: &mut [u8],
+        mut line: impl FnMut() -> Option<bool>,
+        mut on_report: impl FnMut(&[u8], Option<bool>),
+    ) -> Look {
+        let level = line();
+        match self.read_input(buf) {
+            Ok(Input::Report(report)) => {
+                if self.gate.fresh(report, level) {
+                    on_report(report, level);
+                    Look::Report
+                } else {
+                    Look::Answered
+                }
+            }
+            Ok(Input::Empty) => Look::Answered,
+            // A length the device cannot mean is still an answer: it acknowledged its address and put bytes on the bus.
+            Err(Error::BadInput(_)) => Look::Answered,
+            Err(_) => Look::Unreachable,
+        }
     }
 
     /// Whether the interrupt line has been seen to move, which ends the reads it did not ask for.
@@ -1451,6 +1486,9 @@ const CONSUMER_KEYS: [u16; 23] = [
     172, 158, 159, 173,
 ];
 
+/// When to look at a device that has stopped being heard from, and how often to reset it (patch 1412).
+pub mod alive;
+pub use alive::{Alive, Counts, Look, Next};
 pub mod fnrow;
 pub mod gesture_out;
 pub mod setup;

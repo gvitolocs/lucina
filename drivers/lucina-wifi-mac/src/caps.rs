@@ -251,10 +251,18 @@ pub fn intersect_vht(own: &VhtCaps, peer: &VhtCaps) -> Option<VhtCaps> {
         let (own_rx, own_tx) = (field(own.rx_mcs_map), field(own.tx_mcs_map));
         let (mut peer_rx, mut peer_tx) = (field(peer.rx_mcs_map), field(peer.tx_mcs_map));
         if peer_tx != NONE {
-            peer_tx = if own_rx == NONE { NONE } else { peer_tx.min(own_rx) };
+            peer_tx = if own_rx == NONE {
+                NONE
+            } else {
+                peer_tx.min(own_rx)
+            };
         }
         if peer_rx != NONE {
-            peer_rx = if own_tx == NONE { NONE } else { peer_rx.min(own_tx) };
+            peer_rx = if own_tx == NONE {
+                NONE
+            } else {
+                peer_rx.min(own_tx)
+            };
         }
         rx_map |= peer_rx << (i * 2);
         tx_map |= peer_tx << (i * 2);

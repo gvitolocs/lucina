@@ -728,9 +728,7 @@ fn hwreset_retries_a_failed_start_after_a_second() {
     assert_eq!(reset.tries, 2);
     assert_eq!(
         without_ticks(&dev.bus_mut().log),
-        [
-            "w8", "u500", "w8", "s1000", "w8", "s60", "w1", "w8", "s60"
-        ],
+        ["w8", "u500", "w8", "s1000", "w8", "s60", "w1", "w8", "s60"],
     );
 }
 
@@ -1078,7 +1076,9 @@ fn set_feature_is_i2c_hid_set_or_send_report() {
     dev.set_feature(0x20, &[1, 2]).unwrap();
     assert_eq!(
         dev.bus_mut().writes.last().unwrap(),
-        &vec![0x22, 0x00, 0x3f, 0x03, 0x20, 0x23, 0x00, 0x05, 0x00, 0x20, 0x01, 0x02]
+        &vec![
+            0x22, 0x00, 0x3f, 0x03, 0x20, 0x23, 0x00, 0x05, 0x00, 0x20, 0x01, 0x02
+        ]
     );
 }
 
@@ -1091,10 +1091,16 @@ fn get_feature_is_i2c_hid_get_report() {
     let report = dev.get_feature(2, 2, &mut buf).unwrap().to_vec();
     assert_eq!(report, vec![0x02, 0x05]);
     // Command register, (3 << 4) | 2, GET_REPORT, data register.
-    assert_eq!(dev.bus_mut().write_reads.last().unwrap(), &vec![0x22, 0x00, 0x32, 0x02, 0x23, 0x00]);
+    assert_eq!(
+        dev.bus_mut().write_reads.last().unwrap(),
+        &vec![0x22, 0x00, 0x32, 0x02, 0x23, 0x00]
+    );
     // Another report ID in the answer is refused, an empty answer is empty.
     dev.bus_mut().mem[0x22..0x26].copy_from_slice(&[0x04, 0x00, 0x07, 0x05]);
-    assert_eq!(dev.get_feature(2, 2, &mut buf), Err(Error::WrongReport { asked: 2, got: 7 }));
+    assert_eq!(
+        dev.get_feature(2, 2, &mut buf),
+        Err(Error::WrongReport { asked: 2, got: 7 })
+    );
     dev.bus_mut().mem[0x22..0x24].copy_from_slice(&[0x02, 0x00]);
     assert_eq!(dev.get_feature(2, 2, &mut buf), Ok(&[][..]));
 }
@@ -1103,18 +1109,17 @@ fn get_feature_is_i2c_hid_get_report() {
 /// report 1 keyboard, 3 Consumer Control (one 16-bit usage 0-0x3ff), 5 vendor page 0xff7f, 6 Wireless Radio Button,
 /// 13 System Control buttons.
 pub(crate) const GBGO_KEYBOARD: &[u8] = &[
-        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15,
-        0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x03,
-        0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75,
-        0x03, 0x91, 0x03, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0xff, 0x05, 0x07, 0x19, 0x00,
-        0x29, 0xff, 0x81, 0x00, 0xc0, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x95, 0x01,
-        0x75, 0x10, 0x15, 0x00, 0x26, 0xff, 0x03, 0x19, 0x00, 0x2a, 0xff, 0x03, 0x81, 0x00, 0xc0,
-        0x06, 0x7f, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x05, 0x19, 0x00, 0x29, 0xff, 0x15, 0x00,
-        0x25, 0xff, 0x75, 0x08, 0x95, 0x08, 0x81, 0x00, 0xc0, 0x05, 0x01, 0x09, 0x0c, 0xa1, 0x01,
-        0x85, 0x06, 0x15, 0x00, 0x25, 0x01, 0x09, 0xc6, 0x95, 0x01, 0x75, 0x01, 0x81, 0x06, 0x75,
-        0x07, 0x81, 0x03, 0xc0, 0x05, 0x01, 0x09, 0x80, 0xa1, 0x01, 0x85, 0x0d, 0x05, 0x09, 0x19,
-        0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06,
-        0x81, 0x03, 0x95, 0x08, 0x19, 0x01, 0x29, 0xff, 0x91, 0x02, 0xc0,
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x03, 0x95, 0x05,
+    0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x03,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0xff, 0x05, 0x07, 0x19, 0x00, 0x29, 0xff, 0x81, 0x00,
+    0xc0, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x95, 0x01, 0x75, 0x10, 0x15, 0x00, 0x26,
+    0xff, 0x03, 0x19, 0x00, 0x2a, 0xff, 0x03, 0x81, 0x00, 0xc0, 0x06, 0x7f, 0xff, 0x09, 0x01, 0xa1,
+    0x01, 0x85, 0x05, 0x19, 0x00, 0x29, 0xff, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x08, 0x81,
+    0x00, 0xc0, 0x05, 0x01, 0x09, 0x0c, 0xa1, 0x01, 0x85, 0x06, 0x15, 0x00, 0x25, 0x01, 0x09, 0xc6,
+    0x95, 0x01, 0x75, 0x01, 0x81, 0x06, 0x75, 0x07, 0x81, 0x03, 0xc0, 0x05, 0x01, 0x09, 0x80, 0xa1,
+    0x01, 0x85, 0x0d, 0x05, 0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95,
+    0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03, 0x95, 0x08, 0x19, 0x01, 0x29, 0xff, 0x91, 0x02, 0xc0,
 ];
 
 #[test]
@@ -1123,7 +1128,13 @@ fn the_laptops_consumer_keys() {
     assert_eq!(fmt.report_id, Some(1));
     let mut kb = Keyboard::new(fmt);
     let mut ev = Vec::new();
-    for (usage, code) in [(0x6fu16, 225u16), (0x70, 224), (0xe9, 115), (0xea, 114), (0xe2, 113)] {
+    for (usage, code) in [
+        (0x6fu16, 225u16),
+        (0x70, 224),
+        (0xe9, 115),
+        (0xea, 114),
+        (0xe2, 113),
+    ] {
         ev.clear();
         kb.feed(&[3, usage as u8, (usage >> 8) as u8], |e| ev.push(e));
         kb.feed(&[3, 0, 0], |e| ev.push(e));
@@ -1144,9 +1155,291 @@ fn the_laptops_radio_button() {
     kb.feed(&[6, 0x01], |e| ev.push(e));
     kb.feed(&[6, 0x01], |e| ev.push(e));
     kb.feed(&[6, 0x00], |e| ev.push(e));
-    assert_eq!(ev.iter().map(|e| (e.code, e.pressed)).collect::<Vec<_>>(), [(247, true), (247, false)]);
+    assert_eq!(
+        ev.iter().map(|e| (e.code, e.pressed)).collect::<Vec<_>>(),
+        [(247, true), (247, false)]
+    );
     ev.clear();
     kb.feed(&[5, 1, 2, 3, 4, 5, 6, 7, 8], |e| ev.push(e));
     kb.feed(&[13, 0x01], |e| ev.push(e));
-    assert!(ev.is_empty(), "the vendor and system control reports change nothing");
+    assert!(
+        ev.is_empty(),
+        "the vendor and system control reports change nothing"
+    );
+}
+
+// Patch 1412: a keyboard that went silent after a start that worked. TC-C030's boot 6 is the machine these tests stand for:
+// the keyboard's line moved twice during its setup (`evidence-TC/new-kernel-hid-lines.txt`), its thread parked at 2.754 s, and
+// the next traffic of any kind for that device was the `SET_POWER SLEEP` of 900.663 s, which it did not acknowledge.
+// `alive::tests` covers the windows and the back-offs; what is here is the device end of it: the look's three answers, and
+// whether a thread that follows them gets its keyboard back.
+
+/// The line of a device that has moved and gone quiet, which is what ends the reads of [`ReadGate::tick`].
+fn high() -> Option<bool> {
+    Some(false)
+}
+
+/// `bytes` as a device frames an input report for [`Device::read_input`]: its own length first, counting itself.
+fn input(bytes: &[u8]) -> Vec<u8> {
+    let mut report = vec![bytes.len() as u8 + 2, 0];
+    report.extend_from_slice(bytes);
+    report
+}
+
+/// A boot keyboard's report of one key: ID 1, no modifiers, usage 0x04 ('a' with no shift) in the first slot.
+const KEY_A: [u8; 8] = [1, 0, 0x04, 0, 0, 0, 0, 0];
+
+#[test]
+fn a_report_the_line_never_told_us_about_is_found_by_the_look_and_delivered() {
+    let mut dev = device(vec![]);
+    let mut alive = Alive::new(0);
+    // The line moves once, as the keyboard's did at 2.664 s and 2.753 s: from then on `poll` reads nothing at all, because a
+    // level interrupt that has worked is not one the driver doubts.
+    dev.poll(&mut [0u8; 16], high, |_, _| unreachable!())
+        .unwrap();
+    dev.poll(&mut [0u8; 16], || Some(true), |_, _| {}).unwrap();
+    dev.poll(&mut [0u8; 16], high, |_, _| unreachable!())
+        .unwrap();
+    assert!(dev.line_moved(), "the line was seen to change");
+    // A key is pressed and its interrupt is not delivered: the report sits in the device with the line reading high.
+    dev.bus_mut().inputs = vec![input(&KEY_A)];
+    for _ in 0..20 {
+        dev.poll(&mut [0u8; 16], high, |_, _| {
+            unreachable!("nothing is read from a line that has moved")
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        alive.next(999),
+        Next::Wait { us: 1_000 },
+        "the window a silent thread is held to"
+    );
+    assert_eq!(alive.next(1_000), Next::Look);
+    let mut got = Vec::new();
+    let look = dev.look(&mut [0u8; 16], high, |report, level| {
+        got.push((report.to_vec(), level))
+    });
+    assert_eq!(
+        look,
+        Look::Report,
+        "the device had something to say and never said it"
+    );
+    assert_eq!(
+        got,
+        vec![(KEY_A.to_vec(), Some(false))],
+        "it is handed over like any other report"
+    );
+    alive.looked(1_000, look);
+    assert_eq!((alive.counts().looks, alive.counts().reports), (1, 1));
+    assert!(!alive.unreachable());
+    assert_eq!(
+        alive.next(1_000),
+        Next::Wait { us: 1_000_000 },
+        "and reading it is what lets its line go high again"
+    );
+}
+
+#[test]
+fn a_device_that_stops_answering_is_marked_handed_a_handshake_and_comes_back() {
+    let mut dev = device(vec![]);
+    let mut alive = Alive::new(0);
+    dev.poll(&mut [0u8; 16], high, |_, _| unreachable!())
+        .unwrap();
+    dev.poll(&mut [0u8; 16], || Some(true), |_, _| {}).unwrap();
+    dev.poll(&mut [0u8; 16], high, |_, _| unreachable!())
+        .unwrap();
+    // The device leaves the bus: from here every transfer is refused.
+    dev.bus_mut().fail_reads = u32::MAX;
+    dev.bus_mut().failures = u32::MAX;
+    assert_eq!(alive.next(1_000), Next::Look);
+    assert_eq!(
+        dev.look(&mut [0u8; 16], high, |_, _| unreachable!()),
+        Look::Unreachable,
+        "the difference between idle and gone, which a parked thread cannot tell"
+    );
+    alive.looked(1_000, Look::Unreachable);
+    assert!(alive.unreachable());
+    assert!(
+        alive.reset_now(1_000),
+        "the death itself earns a handshake at once"
+    );
+    assert!(
+        dev.hwreset(&mut [0u8; 16], high).is_err(),
+        "and it fails while the device is off the bus"
+    );
+    assert!(
+        !alive.reset_now(2_000),
+        "the next one waits the 30 s the back-off says"
+    );
+    // A look inside that wait still answers nothing, and the mark stands.
+    assert_eq!(
+        dev.look(&mut [0u8; 16], high, |_, _| unreachable!()),
+        Look::Unreachable
+    );
+    alive.looked(2_000, Look::Unreachable);
+    assert_eq!(
+        alive.next(2_000),
+        Next::Wait { us: 30_000_000 },
+        "asked again at the dead rate"
+    );
+    // The rail comes back - this keyboard is powered by the EC (`docs/research/juno-fnkeys.md` §8) - and one look finds it.
+    dev.bus_mut().fail_reads = 0;
+    dev.bus_mut().failures = 0;
+    dev.bus_mut().inputs = vec![input(&KEY_A)];
+    assert_eq!(alive.next(32_000), Next::Look);
+    let mut got = 0;
+    assert_eq!(
+        dev.look(&mut [0u8; 16], high, |_, _| got += 1),
+        Look::Report
+    );
+    alive.looked(32_000, Look::Report);
+    assert_eq!(got, 1, "the key it held was given up");
+    assert!(
+        !alive.unreachable(),
+        "the mark is the look's, not the thread's"
+    );
+    assert_eq!(
+        alive.next(32_000),
+        Next::Wait { us: 1_000_000 },
+        "and the debt of handshakes is empty again"
+    );
+    assert!(
+        !alive.reset_now(32_001),
+        "a device just heard from is not reset for being quiet"
+    );
+    alive.transfer_failed(32_002);
+    assert!(
+        alive.reset_now(32_002),
+        "so it is a fresh death that earns the next try"
+    );
+    assert_eq!(
+        alive.counts().resets,
+        2,
+        "the count is the boot's total; what being heard from empties is the back-off, which is why this try ran at once"
+    );
+}
+
+#[test]
+fn a_read_the_line_promised_that_the_bus_refuses_is_the_same_death() {
+    let mut dev = device(vec![input(&KEY_A)]);
+    let mut alive = Alive::new(0);
+    let low = || Some(true);
+    dev.bus_mut().fail_reads = u32::MAX;
+    let err = dev
+        .poll(&mut [0u8; 16], low, |_, _| unreachable!())
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Bus(())),
+        "the line promised a report and the device did not answer"
+    );
+    let counts = alive.transfer_failed(1_000);
+    assert_eq!(
+        counts.failed, 1,
+        "counted for the line the driver prints with the error"
+    );
+    assert!(alive.unreachable(), "and it is the same death a look finds");
+    assert!(alive.reset_now(1_000));
+    // The device was only wedged, not gone: the handshake goes through, it is answered, and the reports come back with it.
+    dev.bus_mut().fail_reads = 0;
+    dev.bus_mut().inputs = vec![];
+    let reset = dev.hwreset(&mut [0u8; 16], low).unwrap();
+    assert_eq!(
+        (reset.ack, reset.tries),
+        (ResetAck::Acknowledged, 1),
+        "one run of the handshake on a device that is there"
+    );
+    dev.bus_mut().inputs = vec![input(&KEY_A)];
+    assert_eq!(
+        dev.look(&mut [0u8; 16], low, |_, _| {}),
+        Look::Report,
+        "and it answers reads again"
+    );
+    alive.looked(3_000, Look::Report);
+    assert!(!alive.unreachable());
+}
+
+#[test]
+fn a_keyboard_that_does_not_answer_at_sleep_time_costs_one_write_and_no_waiting() {
+    // The 900.663 s of `evidence-TC/boot6-last-reset.txt`: SET_POWER SLEEP, NAKed, on the way into a sleep the machine
+    // never finished. The sleep must not fail or half-enter over a device that is gone, so what the crate owes the thread is
+    // that this call comes back at once and leaves the device usable, and what `Alive` owes it is that the answer is known
+    // before the next transfer is tried.
+    let mut dev = device(vec![]);
+    let mut alive = Alive::new(900_000);
+    dev.bus_mut().failures = u32::MAX;
+    let err = dev.set_power(false).unwrap_err();
+    assert!(matches!(err, Error::Bus(())), "address not acknowledged");
+    assert!(
+        dev.bus_mut().writes.is_empty(),
+        "the command was refused, so nothing was recorded as sent"
+    );
+    assert!(
+        dev.bus_mut().sleeps.is_empty(),
+        "and it came back without burning a retry's sleep: the thread parks when it says so"
+    );
+    let counts = alive.transfer_failed(900_663);
+    assert_eq!(counts.failed, 1);
+    assert!(
+        alive.unreachable(),
+        "so the driver knows, before the sleep is over, not at the next boot"
+    );
+    assert!(alive.reset_now(900_663));
+    assert!(
+        !alive.reset_now(900_664),
+        "one handshake, not a loop, while the machine is going down"
+    );
+    // The machine wakes to a device that is there again: the writes go through, and an answer clears the mark.
+    dev.bus_mut().failures = 0;
+    dev.set_power(true).unwrap();
+    alive.looked(901_000, Look::Answered);
+    assert!(!alive.unreachable());
+    assert_eq!(alive.next(901_000), Next::Wait { us: 2_000_000 });
+}
+
+#[test]
+fn a_line_held_low_with_nothing_to_read_is_silence_not_a_dead_device() {
+    // The other half of the brief's (a): an interrupt line stuck low. The reads happen - that is what a low line means - so
+    // the thread is not stuck, the device is merely mute, and what the driver must do is say so rather than reset a working
+    // keyboard every second.
+    let mut dev = device(vec![]);
+    let mut alive = Alive::new(0);
+    let low = || Some(true);
+    let probed = dev.bus_mut().read_lens.len();
+    for _ in 0..100 {
+        dev.poll(&mut [0u8; 16], low, |_, _| unreachable!())
+            .unwrap();
+    }
+    assert_eq!(
+        dev.bus_mut().read_lens.len(),
+        probed + 100,
+        "one read per pass: the queue is empty, so the loop stops at once"
+    );
+    assert!(
+        dev.bus_mut().read_lens[probed..]
+            .iter()
+            .all(|&len| len == 10),
+        "each of them wMaxInputLength, so the device is asked properly"
+    );
+    let look = dev.look(&mut [0u8; 16], low, |_, _| unreachable!());
+    assert_eq!(
+        look,
+        Look::Answered,
+        "it acknowledges: idle bytes, not a gone device"
+    );
+    alive.looked(1_000, look);
+    assert!(!alive.unreachable());
+    assert!(
+        alive.counts().resets == 0 && !alive.reset_now(1_000),
+        "and nothing is reset for being quiet"
+    );
+    assert_eq!(
+        alive.silence_line(alive::SILENCE_LOG_MS),
+        Some(alive::SILENCE_LOG_MS),
+        "what an hour of it earns is a line"
+    );
+    assert_eq!(
+        alive.silence_line(alive::SILENCE_LOG_MS + 1),
+        None,
+        "once an hour, not once a pass"
+    );
 }

@@ -7,6 +7,11 @@
 //! back until the driver has answered: a join (nothing may be sent before the vdev runs and the peer exists) and a key
 //! (the port must not open before the key is in, `HTT_T2H_MSG_TYPE_SEC_IND`).
 //!
+//! The kernel keeps the join it was last asked for - on the derived key, never the passphrase, which is wiped once the
+//! key is derived - and re-runs it on its own, bounded and logged, when a join never completed or when the link later
+//! goes quiet: an associated station the firmware stops delivering to is the state mac80211's beacon monitor cannot see
+//! (the rejoin watch in `poll`).
+//!
 //! A system sleep with no WoWLAN configured is mac80211's own path, in its order: [`Wifi::suspend_quiesce`] until
 //! [`Wifi::quiet`], then [`Wifi::suspend_target`] until [`Wifi::suspended`], and on the way back
 //! [`Wifi::resume_target`] after the copy engine lines are unmasked; the link rejoins from user space (patch 1352).
@@ -36,7 +41,8 @@ use lucina_ath10k::{
 };
 use lucina_wifi_mac::{
     ChannelWidth, Credentials, GroupCipher, HwCaps, JoinInfo, Output, PeerHt, PeerInfo, PhyMode,
-    RxFrame, RxMeta, ScanLeg, Security, Station, StationState,
+    RxFrame, RxMeta, ScanLeg, Security, Station, StationState, Stats,
+    crypto::{hash::hmac_sha256, secret::SecretBytes},
     mlme::{use_11b, wmm_default},
     scan::SCAN_RESULT_EXPIRE_MS,
 };
@@ -51,6 +57,14 @@ const BEST_EFFORT_TID: u8 = 0;
 /// Frames from the network stack waiting for the driver. Beyond this [`Wifi::can_tx`] says no.
 const TX_BACKLOG: usize = 32;
 const RX_BACKLOG: usize = 256;
+
+/// How many times the kernel re-joins a network on its own before it gives up and reports: the tool's five attempts.
+const MAX_REJOINS: u32 = 5;
+/// The wait before each re-join, in ms: the `lucina-wifi` tool's backoff, 2 s doubling to a 30 s cap.
+const REJOIN_BACKOFF_MS: [u64; 5] = [2_000, 4_000, 8_000, 16_000, 30_000];
+/// An associated station that receives no frame at all for this long has a firmware that stopped delivering: it
+/// re-joins. Beacons normally arrive every ~100 ms, so this is not a quiet network, it is a dead one.
+const REJOIN_SILENCE_MS: u64 = 90_000;
 
 /// `chan_to_phymode` for what the station decided.
 fn phymode(mode: PhyMode) -> u8 {
@@ -247,6 +261,24 @@ struct Pending {
     entropy: [u8; 32],
 }
 
+/// The join the kernel keeps to re-run on its own, bounded: what a saved network's join is made of, after the
+/// passphrase was wiped. Not `Debug`: it holds the derived key.
+struct Intent {
+    ssid: Vec<u8>,
+    /// The derived PMK, or `None` for an open network. [`Credentials::psk`] runs it back.
+    pmk: Option<SecretBytes<32>>,
+    /// The entropy of the first attempt; each re-join mixes it with the clock, so no SNonce repeats.
+    entropy: [u8; 32],
+    /// The channel the owner gave, for one directed scan instead of a sweep.
+    freq_mhz: Option<u16>,
+    /// Re-joins scheduled of [`MAX_REJOINS`], fresh for each episode: the port opening resets it.
+    tries: u32,
+    /// When the next re-join goes out, if one is scheduled.
+    next: Option<u64>,
+    /// The bounded give-up is logged once per kept network.
+    gave_up: bool,
+}
+
 pub struct Wifi<P: Platform> {
     driver: Driver<P>,
     station: Option<Station>,
@@ -260,6 +292,9 @@ pub struct Wifi<P: Platform> {
     /// The running scan is the one-channel leg of a join: if it hears nothing, a full sweep follows.
     directed: bool,
     pending: Option<Pending>,
+    /// The join to re-run on its own when it never completed, or the link goes quiet: cleared by [`Wifi::disconnect`]
+    /// and replaced by every [`Wifi::connect`].
+    intent: Option<Intent>,
     ssid: Vec<u8>,
     join_freq: u32,
     qos: bool,
@@ -269,6 +304,10 @@ pub struct Wifi<P: Platform> {
     link_up: bool,
     failed: Option<String>,
     fatal: bool,
+    /// The last frame received (management or data) and the last frame handed to the driver, for the alive line and
+    /// the silence watch. `0`: never.
+    last_rx_ms: u64,
+    last_tx_ms: u64,
     /// Frames and bytes through the network stack, rx and tx.
     counters: [u64; 4],
     /// `lucina.wifi.vht=off`: join as HT.
@@ -296,6 +335,7 @@ impl<P: Platform> Wifi<P> {
             scanning: false,
             directed: false,
             pending: None,
+            intent: None,
             ssid: Vec::new(),
             join_freq: 0,
             qos: false,
@@ -303,6 +343,8 @@ impl<P: Platform> Wifi<P> {
             link_up: false,
             failed: None,
             fatal: false,
+            last_rx_ms: 0,
+            last_tx_ms: 0,
             counters: [0; 4],
             rx_rates: Vec::new(),
             rx: VecDeque::new(),
@@ -384,6 +426,10 @@ impl<P: Platform> Wifi<P> {
     /// The order is wpa_supplicant's over cfg80211: a BSS heard within `IEEE80211_SCAN_RESULT_EXPIRE` (`net/wireless/scan.c`)
     /// is joined at once; else, with a channel, one directed scan of that channel; else (or if that hears nothing) a sweep of
     /// every channel with the SSID in the probes.
+    ///
+    /// The join is kept on its derived key - the passphrase is wiped once the station has the key, as before - so that
+    /// [`Wifi::poll`] re-runs it on its own when it never completed, and the link when it later goes quiet. The next
+    /// [`Wifi::connect`] replaces what is kept; [`Wifi::disconnect`] ends the keeping.
     pub fn connect(
         &mut self,
         ssid: &[u8],
@@ -402,6 +448,29 @@ impl<P: Platform> Wifi<P> {
                 return;
             }
         };
+        self.intent = Some(Intent {
+            ssid: ssid.to_vec(),
+            pmk: creds.pmk(ssid),
+            entropy,
+            freq_mhz,
+            tries: 0,
+            next: None,
+            gave_up: false,
+        });
+        self.last_rx_ms = 0;
+        self.last_tx_ms = 0;
+        self.start_join(ssid, creds, entropy, freq_mhz);
+    }
+
+    /// Hands one join to the scan/join machinery, in the order above. The first attempt and every re-join run on it.
+    fn start_join(
+        &mut self,
+        ssid: &[u8],
+        creds: Credentials,
+        entropy: [u8; 32],
+        freq_mhz: Option<u16>,
+    ) {
+        self.failed = None;
         self.pending = Some(Pending {
             ssid: ssid.to_vec(),
             creds,
@@ -426,6 +495,9 @@ impl<P: Platform> Wifi<P> {
 
     pub fn disconnect(&mut self) {
         self.pending = None;
+        // What the owner left is not kept: nothing re-joins it on its own afterwards (and a system sleep ends the
+        // keeping the same way, the link rejoins from user space as patch 1352 has it).
+        self.intent = None;
         // The flag says what the running scan is for, and its join is gone with the pending one. Left set, the scan's end
         // would take a later join's sweep for the one leg of this one and sweep the bands again for nothing.
         self.directed = false;
@@ -542,8 +614,15 @@ impl<P: Platform> Wifi<P> {
         };
         if let Some(p) = self.pending.take() {
             self.ssid = p.ssid.clone();
-            if let Err(err) = station.connect(&p.ssid, p.creds, p.entropy, now) {
-                self.failed = Some(format!("connect: {err:?}"));
+            let err = station.connect(&p.ssid, p.creds, p.entropy, now).err();
+            if let Some(err) = err {
+                let why = format!("connect: {err:?}");
+                // An attempt that could not even start is a failed join: the kernel re-runs it, bounded. A scheduled
+                // re-join keeps `failed` clear (whoever waits for `connected` must not read a retry as terminal);
+                // a give-up, or no kept join at all, keeps the cause.
+                if !self.schedule_rejoin(why.clone()) && self.failed.is_none() {
+                    self.failed = Some(why);
+                }
             }
             self.pull_outputs();
         }
@@ -595,11 +674,27 @@ impl<P: Platform> Wifi<P> {
         } else {
             self.station.as_ref().and_then(|s| s.next_deadline())
         };
-        match (self.driver.next_deadline(), station) {
+        let mut deadline = match (self.driver.next_deadline(), station) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, None) => a,
             (None, b) => b,
+        };
+        // The kept join's scheduled re-join, and the silence window of an associated link the firmware has stopped
+        // delivering to: both wake the kernel to act on its own, bounded and logged.
+        if let Some(next) = self.intent.as_ref().and_then(|i| i.next) {
+            deadline = Some(deadline.map_or(next, |d| d.min(next)));
         }
+        let quiet = self.link_up
+            && self
+                .station
+                .as_ref()
+                .is_some_and(|s| s.state() == StationState::Connected)
+            && self.last_rx_ms != 0;
+        if quiet {
+            let due = self.last_rx_ms + REJOIN_SILENCE_MS;
+            deadline = Some(deadline.map_or(due, |d| d.min(due)));
+        }
+        deadline
     }
 
     /// Whether the last [`Wifi::poll`] left work the next one does at once (see `Driver::has_work`).
@@ -624,6 +719,115 @@ impl<P: Platform> Wifi<P> {
             station.tick(now_ms);
         }
         self.pull_outputs();
+        self.rejoin_watch(now_ms);
+    }
+
+    /// The kernel's own recoveries, both bounded and logged: a scheduled re-join of the kept network goes out when the
+    /// link is free of everything else, and an associated station the firmware has stopped delivering to re-joins -
+    /// the state mac80211's beacon monitor cannot see when the hardware reports nothing (`HwCaps::connection_monitor`).
+    fn rejoin_watch(&mut self, now_ms: u64) {
+        if self.fatal || self.intent.is_none() {
+            return;
+        }
+        if let Some(due) = self.intent.as_ref().and_then(|i| i.next) {
+            let free = self.wait == Wait::None && !self.scanning && self.outbox.is_empty();
+            if now_ms >= due && free {
+                self.fire_rejoin();
+            }
+            return;
+        }
+        let quiet = self.link_up
+            && self
+                .station
+                .as_ref()
+                .is_some_and(|s| s.state() == StationState::Connected)
+            && self.last_rx_ms != 0
+            && now_ms.saturating_sub(self.last_rx_ms) >= REJOIN_SILENCE_MS;
+        if !quiet {
+            return;
+        }
+        if self.intent.as_ref().is_some_and(|i| i.tries >= MAX_REJOINS) {
+            self.rejoin_gave_up(format!(
+                "nothing received for {} s after {MAX_REJOINS} re-joins",
+                REJOIN_SILENCE_MS / 1000
+            ));
+            return;
+        }
+        self.log.push_back(format!(
+            "associated but nothing received for {} s: re-joining",
+            REJOIN_SILENCE_MS / 1000
+        ));
+        // Re-anchor: the attempt gets its own silence window, so one that fails at once does not spin.
+        self.last_rx_ms = now_ms;
+        self.fire_rejoin();
+    }
+
+    /// Schedules a re-join of the kept network after a link ended or an attempt failed. Returns whether the kernel
+    /// will try again. A scheduled re-join keeps `failed` clear: whoever waits for `connected` must not read a
+    /// failure the kernel is already working on as terminal. Bounded: after [`MAX_REJOINS`] re-joins it gives up,
+    /// once, and says so.
+    fn schedule_rejoin(&mut self, why: String) -> bool {
+        if self.fatal || self.intent.is_none() {
+            return false;
+        }
+        if self.intent.as_ref().is_some_and(|i| i.next.is_some()) {
+            return true;
+        }
+        if self.intent.as_ref().is_some_and(|i| i.tries >= MAX_REJOINS) {
+            self.rejoin_gave_up(format!("{why} after {MAX_REJOINS} re-joins"));
+            return false;
+        }
+        let (tries, secs) = {
+            let intent = self.intent.as_mut().expect("checked above");
+            intent.tries += 1;
+            let backoff = REJOIN_BACKOFF_MS[(intent.tries - 1) as usize];
+            intent.next = Some(self.now + backoff);
+            (intent.tries, backoff / 1000)
+        };
+        self.failed = None;
+        self.log.push_back(format!(
+            "re-joining in {secs} s after {why} (attempt {tries} of {MAX_REJOINS})"
+        ));
+        true
+    }
+
+    /// Runs the kept join again: entropy mixed with the clock and the attempt count, so no SNonce repeats across the
+    /// attempts, the derived key, and the channel the last join ended on when the owner did not give one.
+    fn fire_rejoin(&mut self) {
+        let (ssid, creds, entropy, freq) = {
+            let Some(intent) = self.intent.as_mut() else {
+                return;
+            };
+            intent.next = None;
+            let mut data = [0u8; 12];
+            data[..8].copy_from_slice(&self.now.to_le_bytes());
+            data[8..12].copy_from_slice(&intent.tries.to_le_bytes());
+            let entropy = hmac_sha256(&intent.entropy, &data);
+            let creds = match &intent.pmk {
+                Some(pmk) => Credentials::psk(*pmk.expose()),
+                None => Credentials::open(),
+            };
+            let freq = intent
+                .freq_mhz
+                .or((self.join_freq != 0).then_some(self.join_freq as u16));
+            (intent.ssid.clone(), creds, entropy, freq)
+        };
+        self.start_join(&ssid, creds, entropy, freq);
+    }
+
+    /// The bounded give-up, logged once per kept network: what the owner reads when the kernel has tried everything
+    /// it keeps and the link is still not up. The cause reported is the one that ended the last attempt, with the
+    /// bounded retry count.
+    fn rejoin_gave_up(&mut self, why: String) {
+        let Some(intent) = self.intent.as_mut() else {
+            return;
+        };
+        if intent.gave_up {
+            return;
+        }
+        intent.gave_up = true;
+        self.log.push_back(format!("{why}: giving up"));
+        self.failed = Some(why);
     }
 
     fn on_event(&mut self, event: Event) {
@@ -655,6 +859,7 @@ impl<P: Platform> Wifi<P> {
                 }
             }
             Event::MgmtRx { frame, rssi, freq } => {
+                self.last_rx_ms = now;
                 if let Some(s) = self.station.as_mut() {
                     s.on_mgmt_rx(&frame, rssi.clamp(-128, 127) as i8, freq as u16, now);
                 }
@@ -702,6 +907,7 @@ impl<P: Platform> Wifi<P> {
             }
             Event::TxFree { .. } => {}
             Event::DataRx(frame) => {
+                self.last_rx_ms = now;
                 self.note_rx_rate(frame.rate);
                 let meta = RxMeta {
                     decrypted: frame.decrypted,
@@ -760,7 +966,10 @@ impl<P: Platform> Wifi<P> {
     /// one reported, not what followed from it.
     fn fail_link(&mut self, why: &str) {
         let leaving = self.outbox.iter().any(|o| matches!(o, Output::LeaveBss));
-        if !leaving && self.failed.is_none() {
+        // A link the kernel is already re-joining is not failed: a step of the attempt the deauthentication or beacon
+        // loss ended can still time out late (a key that never went in), and that is not a new terminal cause.
+        let retrying = self.intent.as_ref().is_some_and(|i| i.next.is_some());
+        if !leaving && !retrying && self.failed.is_none() {
             self.failed = Some(why.to_string());
         }
         self.outbox
@@ -807,11 +1016,10 @@ impl<P: Platform> Wifi<P> {
             // A full queue drops the frame (`ath10k_mac_tx_wmi_mgmt`: "wmi mgmt tx queue is full"), and the station's
             // timers do what they do about a frame that got no answer. Holding it would stop everything behind it for
             // as long as the firmware owes completions.
-            Output::TxMgmt(frame) => {
-                if let Err(err) = self.driver.tx_mgmt(&frame) {
-                    self.log.push_back(format!("management frame: {err:?}"));
-                }
-            }
+            Output::TxMgmt(frame) => match self.driver.tx_mgmt(&frame) {
+                Ok(()) => self.last_tx_ms = self.now,
+                Err(err) => self.log.push_back(format!("management frame: {err:?}")),
+            },
             Output::TxData { frame, eapol } => {
                 let sent =
                     self.driver
@@ -819,7 +1027,7 @@ impl<P: Platform> Wifi<P> {
                 match sent {
                     Err(DriverError::Busy) => return Some(Output::TxData { frame, eapol }),
                     Err(err) => self.log.push_back(format!("data frame: {err:?}")),
-                    Ok(_) => {}
+                    Ok(_) => self.last_tx_ms = self.now,
                 }
             }
             Output::JoinBss(info) => {
@@ -919,6 +1127,12 @@ impl<P: Platform> Wifi<P> {
             }
             Output::PortAuthorized => {
                 self.link_up = true;
+                // The link opened: a fresh silence window and a fresh re-join budget, so a quiet network does not inherit
+                // the attempts of the join that led here.
+                self.last_rx_ms = self.now;
+                if let Some(intent) = self.intent.as_mut() {
+                    intent.tries = 0;
+                }
                 self.log.push_back("the port is open".to_string());
             }
             // `pull_outputs` takes these before they get here.
@@ -950,11 +1164,15 @@ impl<P: Platform> Wifi<P> {
             Output::Disconnected { reason } => {
                 self.link_up = false;
                 self.log.push_back(format!("disconnected: {reason:?}"));
-                // The first cause stays: what `fail_link` said beats the `BeaconLost` it made the station report.
-                if !matches!(reason, lucina_wifi_mac::DisconnectReason::Requested)
-                    && self.failed.is_none()
-                {
-                    self.failed = Some(format!("{reason:?}"));
+                // The first cause stays: what the driver said failed the link (`fail_link`) beats the synthetic
+                // `BeaconLost` the teardown that follows it reports. A link that ended on its own is a failed join the
+                // kernel re-runs, bounded; `schedule_rejoin` keeps `failed` clear while it works, and the give-up keeps
+                // the cause.
+                if !matches!(reason, lucina_wifi_mac::DisconnectReason::Requested) {
+                    let why = self.failed.clone().unwrap_or_else(|| format!("{reason:?}"));
+                    if !self.schedule_rejoin(why.clone()) && self.failed.is_none() {
+                        self.failed = Some(why);
+                    }
                 }
             }
         }
@@ -1057,15 +1275,41 @@ impl<P: Platform> Wifi<P> {
             .collect()
     }
 
-    /// For a log: how the driver is doing.
+    /// For a log: how the driver is doing. The link's own state comes first: the alive line is truncated, and what the
+    /// lead needs to tell a stuck station apart from a quiet one - association state, key state, how long ago a frame
+    /// last crossed, the bounded re-join count, and the per-class drop counters - has to survive the cut. No network
+    /// name, no address, no key bytes.
     pub fn health(&self) -> String {
+        let keys = match self.station.as_ref().map(Station::state) {
+            Some(StationState::Connected) => "open",
+            Some(StationState::Handshaking) => "installing",
+            _ => "none",
+        };
+        let rx_age = frame_age(self.last_rx_ms, self.now);
+        let tx_age = frame_age(self.last_tx_ms, self.now);
+        let rejoins = self.intent.as_ref().map_or(0, |i| i.tries);
+        let drops = self
+            .station
+            .as_ref()
+            .map_or_else(Stats::default, Station::stats);
         format!(
-            "tx pending {}, rx fill {}, backlog {}, {:?}, rx rates {:?}",
+            "state {}, keys {}, rx {}, tx {}, rejoins {rejoins}/{MAX_REJOINS}, frames rx {} tx {}, drops closed {} unprotected {} foreign {} malformed {} full {}, tx pending {}, rx fill {}, backlog {}, {:?}, rx rates {:?}",
+            self.state(),
+            keys,
+            rx_age,
+            tx_age,
+            self.counters[0],
+            self.counters[2],
+            drops.rx_port_closed,
+            drops.rx_unprotected,
+            drops.rx_foreign,
+            drops.rx_malformed,
+            drops.rx_queue_full,
             self.driver.tx_pending(),
             self.driver.rx_fill(),
             self.outbox.len(),
             self.driver.stats(),
-            self.rx_rates
+            self.rx_rates,
         )
     }
 
@@ -1091,6 +1335,15 @@ impl<P: Platform> Wifi<P> {
     /// The platform, for the owner's teardown.
     pub fn platform_mut(&mut self) -> &mut P {
         self.driver.platform_mut()
+    }
+}
+
+/// How long ago a frame last crossed, for the alive line: whole seconds, or `never` when none has.
+fn frame_age(ms: u64, now: u64) -> String {
+    if ms == 0 {
+        "never".to_string()
+    } else {
+        format!("{}s", now.saturating_sub(ms) / 1000)
     }
 }
 

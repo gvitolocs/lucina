@@ -1667,6 +1667,42 @@ fn hex_psk_and_passphrase_are_the_same_key() {
 }
 
 #[test]
+fn a_retained_derived_pmk_rejoins_with_the_same_key() {
+    // What an owner keeps after the passphrase was wiped: the derived PMK, which a rejoin runs on.
+    let derived = Credentials::passphrase(PASSPHRASE)
+        .unwrap()
+        .pmk(SSID)
+        .unwrap();
+    assert_eq!(derived.expose(), &ModelAp::new(PASSPHRASE).pmk);
+    let retained = Credentials::psk(*derived.expose());
+    assert_eq!(
+        retained.pmk(SSID).unwrap().expose(),
+        derived.expose(),
+        "the PMK of a retained key is itself"
+    );
+
+    let mut ap = ModelAp::new(PASSPHRASE);
+    let mut sta = Station::new(hw_basic(), STA);
+    sta.on_mgmt_rx(&ap.beacon_frame(), -50, FREQ, 0);
+    sta.connect(SSID, retained, [0x5a; 32], 0).unwrap();
+    drain(&mut sta);
+    sta.on_mgmt_rx(&ap.auth_resp(0), -50, FREQ, 1);
+    drain(&mut sta);
+    sta.on_mgmt_rx(&ap.assoc_resp(0, 5), -50, FREQ, 2);
+    drain(&mut sta);
+    rx(&mut sta, &ap.msg1());
+    assert!(ap.take_msg2(&only_tx_data(&mut sta)));
+    rx(&mut sta, &ap.msg3());
+    let out = drain(&mut sta);
+    let Output::InstallPairwise { tk, .. } = &out[1] else {
+        panic!("pairwise key second");
+    };
+    assert_eq!(*tk.expose(), ap.tk());
+    assert!(matches!(out[3], Output::PortAuthorized));
+    assert_eq!(sta.state(), StationState::Connected);
+}
+
+#[test]
 fn entropy_decides_the_snonce() {
     let ap = ModelAp::new(PASSPHRASE);
     let nonce = |entropy: [u8; 32]| {
@@ -1768,7 +1804,11 @@ fn anything_less_stays_on_40_mhz() {
     for (name, bss, hw) in [
         ("an AP on 40 MHz", vht_bss(0, 0), hw_vht()),
         ("160 MHz in the old form", vht_bss(2, 50), hw_vht()),
-        ("a centre that leaves the primary out", vht_bss(1, 42), hw_vht()),
+        (
+            "a centre that leaves the primary out",
+            vht_bss(1, 42),
+            hw_vht(),
+        ),
         ("no such channels", vht_bss(1, 200), hw_vht()),
         ("a chip without VHT", vht_bss(1, 58), hw_ht()),
         ("an AP without VHT", ht_bss(52, 5260, 1, true), hw_vht()),
@@ -1798,7 +1838,10 @@ fn the_association_request_carries_vht_only_on_80_mhz() {
     let bss = vht_bss(0, 0);
     let plan = lucina_wifi_mac::mlme::plan_connection(&bss, &hw, &reg).unwrap();
     let frame = lucina_wifi_mac::mlme::build_assoc_req(&bss, &STA, &hw, &plan, None, 20);
-    assert!(lucina_wifi_mac::ie::find(&frame[24 + 4..], lucina_wifi_mac::ie::EID_VHT_CAPABILITY).is_none());
+    assert!(
+        lucina_wifi_mac::ie::find(&frame[24 + 4..], lucina_wifi_mac::ie::EID_VHT_CAPABILITY)
+            .is_none()
+    );
 }
 
 #[test]
@@ -1812,7 +1855,10 @@ fn vht_rates_are_what_both_ends_can_do() {
         ..Default::default()
     };
     let got = lucina_wifi_mac::caps::intersect_vht(&own, &peer).unwrap();
-    assert_eq!(got.rx_mcs_map, 0xfff5, "two streams, the lower of 0-8 and 0-9");
+    assert_eq!(
+        got.rx_mcs_map, 0xfff5,
+        "two streams, the lower of 0-8 and 0-9"
+    );
     assert_eq!(got.tx_mcs_map, 0xfff5);
     assert_ne!(got.cap & (1 << 5), 0, "both have the short guard interval");
     assert_eq!((got.cap >> 23) & 7, 7, "the exponent is taken as it is");
@@ -1887,7 +1933,10 @@ fn next_deadline_with_the_firmware_monitor_waits_for_its_loss_report() {
 
 #[test]
 fn next_deadline_without_a_monitor_is_the_beacon_silence() {
-    let mut sta = open_connected(hw_basic()); // connection_monitor: false
+    let sta = open_connected(hw_basic()); // connection_monitor: false
     // The last beacon is the association at t=2; the model beacon advertises 100 TU.
-    assert_eq!(sta.next_deadline(), Some(2 + BEACON_LOSS_COUNT * 100 * 1024 / 1000));
+    assert_eq!(
+        sta.next_deadline(),
+        Some(2 + BEACON_LOSS_COUNT * 100 * 1024 / 1000)
+    );
 }
