@@ -908,6 +908,14 @@ fn succeeds_within(cmd: &mut Command, secs: u64) -> bool {
     }
 }
 
+/// Whether this machine can give a step its capped scope at all, without starting a step: `check-fast` asks once,
+/// before its loop, so a host with no user manager says so in its own words instead of leaving that fact to the
+/// first step's error (ST-R003). The cap itself is still enforced per step by [`run_unit`], which never runs one
+/// uncapped.
+pub fn scope_probe() -> Result<(), String> {
+    scope_prefix().map(|_| ())
+}
+
 /// How to get a scope with a memory cap on this machine.
 fn scope_prefix() -> Result<Vec<String>, String> {
     let base = ["--scope", "--quiet", "--collect"];

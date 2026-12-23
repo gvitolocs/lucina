@@ -63,6 +63,9 @@ std = [
     "mlkem",
     "alloc",
 ]
+# Randomness from /dev/urandom instead of the getrandom crate's fallback, which polls /dev/random forever on a
+# kernel without getrandom(2). Only for such a kernel; see third_party/sunset/src/random.rs.
+vendor-urandom = ["std"]
 
 [lib]
 name = "sunset"

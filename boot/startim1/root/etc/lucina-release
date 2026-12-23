@@ -1,0 +1,7 @@
+LucinaOS "Diana" on the starTIM1
+  kernel    : the stock recovery partition's own Linux 2.6.38.6+ (reused byte for byte)
+  root      : this initramfs, in RAM. /system and /data are not mounted, Android does not run.
+  shell     : BusyBox 1.37.0, musl, static, armv7
+  ssh       : /sbin/lucina-sshd (Rust, services/lucina-remote) on 192.168.42.1:22 over usb0, key-only
+  init      : /init = boot/startim1/init.sh
+  flash map : cat /proc/mtd. Nothing is written to the flash unless a command says so.

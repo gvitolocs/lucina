@@ -1,0 +1,9 @@
+[package]
+name = "lucina-suspend"
+description = "The suspend framework's ordering and back-out rules: one list with suppliers first, suspend backwards and resume forwards, a refused hook or a pending wake undoing exactly what was done, and the record of how the last try went. No devices, no registers, no threads: no_std, no dependencies, tested on the host"
+# Spelled out rather than taken from the workspace: the kernel build copies this crate into the Asterinas tree
+# (kernel/inject.txt), whose workspace has no such keys.
+edition = "2024"
+publish = false
+
+[dependencies]

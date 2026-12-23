@@ -10,3 +10,6 @@ stateright = "0.31"
 # The models call the shipped state machines where they can, or check themselves against them (conformance tests).
 lucina-rcu = { path = "../../kernel/lucina-rcu" }
 lucina-boot = { path = "../../kernel/lucina-boot", default-features = false }
+lucina-wdt = { path = "../../kernel/lucina-wdt" }
+lucina-suspend = { path = "../../kernel/lucina-suspend" }
+lucina-watchd = { path = "../../services/lucina-watchd" }

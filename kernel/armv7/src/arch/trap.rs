@@ -54,7 +54,8 @@ fn ifsr_ifar() -> (u32, u32) {
 extern "C" fn rust_exception(kind: u32, spsr: u32, frame: &mut Frame) -> u32 {
     if kind == 1 && EXPECT_UNDEF.swap(false, Ordering::SeqCst) {
         UNDEF_SEEN.fetch_add(1, Ordering::SeqCst);
-        return frame.pc + 4;
+        let step = if (spsr & 0x20) != 0 { 2 } else { 4 };
+        return frame.pc + step;
     }
     let name = KINDS.get(kind as usize).copied().unwrap_or("?");
     crate::println!("\n*** {} exception at pc {:#010x}, spsr {:#010x}", name, frame.pc, spsr);
@@ -81,6 +82,9 @@ extern "C" fn rust_exception(kind: u32, spsr: u32, frame: &mut Frame) -> u32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn rust_irq() {
+    if !gic::is_initialized() {
+        return;
+    }
     loop {
         let iar = gic::ack();
         let irq = iar & 0x3ff;

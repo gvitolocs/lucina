@@ -7,6 +7,16 @@
 linker = "rust-lld"
 rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
 
+# The same recipe for 32-bit ARM, for the starTIM1's userland (docs/research/galaxy-s-install-model.md §6 step 3):
+# the armv7-unknown-linux-musleabihf rust-std bundles libc.a and the crt objects in self-contained/, so rust-lld
+# links a static musl binary with no cross C toolchain. musl, not glibc, because this handset runs Linux 2.6.38
+# (meta/config, "Linux version 2.6.38.6+"): the glibc on buildhost is built for >= 3.2.
+#   rustup target add armv7-unknown-linux-musleabihf
+#   cargo build --release -p lucina-remote --bin lucina-sshd --target armv7-unknown-linux-musleabihf
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld", "-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
+
 # Juno with no C library (docs/research/juno-pure-rust.md): the -gnu target only for its Rust std, which is built against
 # Eyra's libc in Rust (third_party/eyra-stack), never against glibc. Static and not PIE: origin starts the program and does no
 # relocations. c-scape's empty libc.a and friends keep the linker from finding a system libc. Needs the pinned nightly:
@@ -23,3 +33,6 @@ AR_aarch64_unknown_linux_musl = "llvm-ar-18"
 CC_aarch64_unknown_linux_gnu = "clang"
 CFLAGS_aarch64_unknown_linux_gnu = "--target=aarch64-unknown-linux-gnu -ffreestanding"
 AR_aarch64_unknown_linux_gnu = "llvm-ar-18"
+CC_armv7_unknown_linux_musleabihf = "clang"
+CFLAGS_armv7_unknown_linux_musleabihf = "--target=armv7-unknown-linux-musleabihf"
+AR_armv7_unknown_linux_musleabihf = "llvm-ar-18"

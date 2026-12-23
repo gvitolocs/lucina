@@ -62,9 +62,9 @@ fn main() {
             last_pet = Instant::now();
             pets += 1;
             barked = false;
-            if pets == 1 || pets.is_multiple_of(5) {
-                println!("wdt-model: pet {pets}");
-            }
+            // Every pet is printed: a test that wants to know whether anything was petted inside a window of a few
+            // seconds cannot be answered by a line every fifth time.
+            println!("wdt-model: pet {pets}");
         }
         if enabled {
             let seconds = last_pet.elapsed().as_secs_f64();

@@ -28,6 +28,11 @@ serde_json = "1"
 log = "0.4"
 
 [features]
+# Draws every random byte from /dev/urandom rather than through the getrandom crate. For the starTIM1's vendor
+# kernel, which has no getrandom(2) and a /dev/random pool nothing credits: there the crate's own fallback
+# would wait forever, between the version exchange and the key exchange. scripts/diana-startim1.sh builds the
+# handset's sshd with this on and nothing else does.
+vendor-urandom = ["sunset/vendor-urandom"]
 # Adds the QEMU proof's board (`qemu-virt-test`) to the net installer's compiled write set. Off by default and never on in a
 # release build: only scripts/qemu-net-install.sh builds with it, so that no real board is ever allowed by it.
 qemu-test-board = []

@@ -28,8 +28,39 @@ pub struct Entry {
 }
 
 pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFBLK: u32 = 0o060000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
+
+/// Which kind of device a `mknod`-style entry names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    Char,
+    Block,
+}
+
+/// A device node, for a kernel with no `devtmpfs`.
+///
+/// The starTIM1's vendor kernel has `# CONFIG_DEVTMPFS is not set` (`meta/config`), so nothing creates
+/// `/dev/console` at boot — and PID 1 opens the console before running a single instruction of `/init`, so the
+/// archive itself has to carry it. `perms` is the permission bits only (`0o620` for the console).
+pub fn node(name: &str, kind: NodeKind, major: u32, minor: u32, perms: u32) -> Entry {
+    Entry {
+        name: name.into(),
+        mode: match kind {
+            NodeKind::Char => S_IFCHR,
+            NodeKind::Block => S_IFBLK,
+        } | perms,
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        mtime: 0,
+        rdevmajor: major,
+        rdevminor: minor,
+        data: Vec::new(),
+    }
+}
 
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -257,6 +288,19 @@ mod tests {
             read_archive(&write_gzip(&entries).unwrap()).unwrap(),
             entries
         );
+    }
+
+    #[test]
+    fn device_nodes_survive_the_round_trip() {
+        let entries = vec![
+            node("dev/console", NodeKind::Char, 5, 1, 0o620),
+            node("dev/null", NodeKind::Char, 1, 3, 0o666),
+            node("dev/mtdblock0", NodeKind::Block, 31, 0, 0o600),
+        ];
+        assert_eq!(entries[0].mode, S_IFCHR | 0o620);
+        assert_eq!(entries[2].mode, S_IFBLK | 0o600);
+        let out = write_gzip(&entries).unwrap();
+        assert_eq!(read_archive(&out).unwrap(), entries);
     }
 
     #[test]

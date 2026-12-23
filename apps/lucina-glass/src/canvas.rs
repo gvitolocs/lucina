@@ -185,6 +185,43 @@ fn sd_rrect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, rad: f32) -> f
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
 }
 
+/// The three blend tables of [`Canvas::fill_run`] for one exact colour and alpha, kept for as long as those two
+/// stand still. A run is a row and a row is short: rebuilding 768 entries of `((s - d) * alpha + d).round()` for
+/// every row of a plate costs more than blending the row, which a translucent 89 x 53 px fill measured as 22.4 ns/px
+/// on the build host with the tables thrown away each time.
+struct LutMemo {
+    key: Option<(u32, u32)>,
+    luts: Box<[[u8; 256]; 3]>,
+}
+
+impl Default for LutMemo {
+    fn default() -> Self {
+        Self {
+            key: None,
+            luts: Box::new([[0u8; 256]; 3]),
+        }
+    }
+}
+
+impl LutMemo {
+    /// The tables for `c`'s three bytes at `alpha`, built only when the pair differs from the last one asked for.
+    fn for_blend(&mut self, c: Color, alpha: f32) -> &[[u8; 256]; 3] {
+        let key = (c.xrgb(), alpha.to_bits());
+        if self.key != Some(key) {
+            let mut luts = [[0u8; 256]; 3];
+            for (lut, s) in luts.iter_mut().zip([c.r, c.g, c.b]) {
+                for (d, v) in lut.iter_mut().enumerate() {
+                    let dv = d as f32;
+                    *v = ((s as f32 - dv) * alpha + dv).round() as u8;
+                }
+            }
+            *self.luts = luts;
+            self.key = Some(key);
+        }
+        &self.luts
+    }
+}
+
 /// An XRGB8888 canvas drawn in dp.
 #[derive(Clone)]
 pub struct Canvas {
@@ -236,8 +273,46 @@ impl Canvas {
         R::new(0.0, 0.0, self.w as f32 / self.k, self.h as f32 / self.k)
     }
 
+    /// Fill the clipped rectangle with `c`. The clip is honoured rather than ignored: a handset area is a band of
+    /// the page, and an unbounded `fill` of all 153,600 pixels costs the frame memory it has already decided not to
+    /// show. With no clip (every plate, every whole-page pass) this is the same `px.fill` it always was.
     pub fn clear(&mut self, c: Color) {
-        self.px.fill(c.xrgb());
+        let v = c.xrgb();
+        let stride = self.w as usize;
+        let (x0, y0, x1, y1) = self.clip;
+        if x1 <= x0 {
+            return;
+        }
+        for y in y0.max(0)..y1.min(self.h as i32) {
+            let a = y as usize * stride + x0 as usize;
+            self.px[a..a + (x1 - x0) as usize].fill(v);
+        }
+    }
+
+    /// Paint the plate `src` into the clipped rectangle. The screens reach for this instead of a
+    /// `px.copy_from_slice` of the whole canvas: an area render is clipped to its own box, and copying a 320 x 480
+    /// plate to repaint a band half that size moves 614 KB of memory for the 300 KB of glass that will be read
+    /// back. Pixels outside the clip keep what they had, which is what a clip has always promised; `verify`, the
+    /// plates and the transition all render unclipped and so are unaffected.
+    ///
+    /// `src` must be the same geometry as `self`, which is how the plates are made: a `Backdrop` is built from the
+    /// canvas it is about to paint. A plate of another size falls back to the whole-canvas copy rather than
+    /// reading out of bounds.
+    pub fn paint_backdrop(&mut self, src: &Canvas) {
+        let (x0, y0, x1, y1) = self.clip;
+        if x1 <= x0 {
+            return;
+        }
+        if src.w != self.w || src.h != self.h || src.px.len() != self.px.len() {
+            self.px.copy_from_slice(&src.px);
+            return;
+        }
+        let stride = self.w as usize;
+        for y in y0.max(0)..y1.min(self.h as i32) {
+            let a = y as usize * stride + x0 as usize;
+            let b = a + (x1 - x0) as usize;
+            self.px[a..b].copy_from_slice(&src.px[a..b]);
+        }
     }
 
     /// A dp length in pixels.
@@ -333,8 +408,10 @@ impl Canvas {
 
     /// Fill pixels `a..=b` of row `y` (already inside the clip) with `c` at full coverage: the same bytes as [`Canvas::blend_px`]
     /// with coverage 1 for each, without its per-pixel float work. An opaque colour is written; a translucent one goes through a
-    /// table of the float formula's results for each byte value, built once for the run.
-    fn fill_run(&mut self, y: i32, a: i32, b: i32, c: Color) {
+    /// table of the float formula's results for each byte value, taken from [`LutMemo`] -- which builds them when the colour or
+    /// the alpha changes, because a run is a row, and a row of a plate is narrower than the 768 entries it would take to
+    /// rebuild them.
+    fn fill_run(&mut self, y: i32, a: i32, b: i32, c: Color, memo: &mut LutMemo) {
         if a > b {
             return;
         }
@@ -354,15 +431,8 @@ impl Canvas {
             span.fill(c.xrgb());
             return;
         }
-        let lut = |s: u8| -> [u8; 256] {
-            let mut t = [0u8; 256];
-            for (d, v) in t.iter_mut().enumerate() {
-                let dv = d as f32;
-                *v = ((s as f32 - dv) * alpha + dv).round() as u8;
-            }
-            t
-        };
-        let (lr, lg, lb) = (lut(c.r), lut(c.g), lut(c.b));
+        let l = memo.for_blend(c, alpha);
+        let (lr, lg, lb) = (&l[0], &l[1], &l[2]);
         for p in span {
             let d = *p;
             *p = ((lr[((d >> 16) & 0xff) as usize] as u32) << 16)
@@ -437,6 +507,7 @@ impl Canvas {
             return;
         };
         let (cx, cy, hw, hh) = (x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0);
+        let mut memo = LutMemo::default();
         // Where the coverage is known without the distance: a fill's (and a soft edge's) inside is 1; a stroke's inside is 0.
         let margin = if soft > 0.0 {
             soft
@@ -452,7 +523,7 @@ impl Canvas {
             if ia <= ib && stroke <= 0.0 {
                 // The colour may depend on the row only (fills, gradients): one value for the run.
                 let c = color(ia as f32 + 0.5, fy);
-                self.fill_run(py, ia, ib, c);
+                self.fill_run(py, ia, ib, c, &mut memo);
             }
             for pxx in x0..x1 {
                 if pxx >= ia && pxx <= ib {

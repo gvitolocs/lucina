@@ -1360,7 +1360,10 @@ fn portable_members(
             if l.starts_with('#') {
                 continue;
             }
-            if l.contains("\"/home/") || l.contains("file:///") {
+            if l.contains("\"/home/")
+                || l.contains("file:///")
+                || l.contains("gvitolocs/secretary-crates")
+            {
                 bad.insert(dir.clone());
             }
             if let Some(i) = l.find("path = \"") {
@@ -1698,6 +1701,18 @@ fn merge_step_cap() -> u64 {
     MergeCaps::from_env()
         .plain
         .unwrap_or(MERGE_STEP_LIMIT_DEFAULT)
+}
+
+/// A step the runner could not start at all — no memory-capped scope, no launcher, the cap refused by the kernel.
+/// It is one failed step, printed in the shape a step line already has so `scripts/check-fast`'s pass reads its
+/// tail, and the run continues: a machine that gives no scope has to report N failures and a summary, never an
+/// aborted run with no number in it (ST-R003). It is never a skip, because a skip says the step had nothing to do.
+fn record_unstarted_step(name: &str, secs: f64, why: &str, failed: &mut Vec<String>) {
+    println!("FAIL {name:<28} {secs:>6.1}s");
+    for l in why.lines() {
+        println!("    {l}");
+    }
+    failed.push(format!("{name}: {why}"));
 }
 
 /// One step of `check-fast`, with the merge-gate limit applied. `Some(entry)` is a failure. At the merge gate a step past its limit
@@ -2361,6 +2376,17 @@ fn cmd_check_fast(a: &Args) -> Result<i32, String> {
         "check-fast: {} changed file(s) against {base_ref}",
         changed.len() + raw.len()
     );
+    // Asked once, here, and never as a stop: the cap is a gate rule and stays one (no step ever runs uncapped, and
+    // the tool never runs `sudo`), but a machine that cannot give a scope is a finding about the machine. Before
+    // this the first step's refusal escaped with `?`, the loop was never entered and `FastEnd` printed
+    // `aborted after 0s, no summary` — a tooling refusal, indistinguishable from a tree that failed everything and
+    // with no failure count to read (ST-R003). Below, each step that cannot start counts as one failure and the
+    // run still ends with its summary line.
+    if let Err(why) = runner::scope_probe() {
+        println!(
+            "check-fast: no memory-capped scope on this machine: {why}; every step is attempted and counted as failed, not skipped"
+        );
+    }
     let b = runner::budget(a.num("--mem-cap-gib", 8)?, None, runner::mem_total()?)?;
     // Where this run lives while it runs: the directory `--out` names for the step reports and the proof json, the copy of
     // this binary its steps start from, and nothing else. It goes with the run however the run ended (`RunDir`).
@@ -2389,8 +2415,11 @@ fn cmd_check_fast(a: &Args) -> Result<i32, String> {
                 tc: &runner::Toolchain,
                 failed: &mut Vec<String>|
      -> Result<(), String> {
-        if let Some(f) = gated_step(name, cmd, kind, t, merge_gate, &b, tc, &out)? {
-            failed.push(f);
+        let began = std::time::Instant::now();
+        match gated_step(name, cmd, kind, t, merge_gate, &b, tc, &out) {
+            Err(e) => record_unstarted_step(name, began.elapsed().as_secs_f64(), &e, failed),
+            Ok(None) => {}
+            Ok(Some(f)) => failed.push(f),
         }
         Ok(())
     };
@@ -2721,18 +2750,28 @@ fn cmd_check_fast(a: &Args) -> Result<i32, String> {
                     } else {
                         "script"
                     };
-                    if !fast_step(&unit_name, &cmd, kind, 120, None, &b, &tc, &out)?.0 {
-                        let json = fs::read_to_string(
-                            Path::new(&out).join(format!("fast__{unit_name}.json")),
-                        )
-                        .unwrap_or_default();
-                        if json.contains("\"exit_code\":75,") {
-                            skipped.push(format!(
-                                "{}: the verify lock is busy, GitHub runs it",
-                                u.name
-                            ));
-                        } else {
-                            failed.push(unit_name);
+                    let began = std::time::Instant::now();
+                    match fast_step(&unit_name, &cmd, kind, 120, None, &b, &tc, &out) {
+                        Err(e) => record_unstarted_step(
+                            &unit_name,
+                            began.elapsed().as_secs_f64(),
+                            &e,
+                            &mut failed,
+                        ),
+                        Ok((true, _)) => {}
+                        Ok((false, _)) => {
+                            let json = fs::read_to_string(
+                                Path::new(&out).join(format!("fast__{unit_name}.json")),
+                            )
+                            .unwrap_or_default();
+                            if json.contains("\"exit_code\":75,") {
+                                skipped.push(format!(
+                                    "{}: the verify lock is busy, GitHub runs it",
+                                    u.name
+                                ));
+                            } else {
+                                failed.push(unit_name);
+                            }
                         }
                     }
                 }
@@ -3117,13 +3156,17 @@ mod tests {
                 "crates/f",
                 "[dependencies]\ng = { git = \"file:///home/user/g\" }\n",
             ),
+            (
+                "crates/g",
+                "[dependencies]\nh = { git = \"https://github.com/gvitolocs/secretary-crates\" }\n",
+            ),
         ]
         .into_iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
         let (keep, dropped) = portable_members(&m, &|_| true);
         assert_eq!(keep, vec!["crates/d".to_string(), "crates/e".to_string()]);
-        assert_eq!(dropped.len(), 4);
+        assert_eq!(dropped.len(), 5);
     }
 
     #[test]
