@@ -344,9 +344,9 @@ pub fn power_rows(state: Option<&str>) -> Rows {
 }
 
 /// The rows of the Power page that can be changed, in the order `main.rs` steps them: the light, the two screen-off timers,
-/// "Sleep after" and "Standby after" (the owner's, 2026-11-08). How many of [`screen_rows`] can be changed: the rest only say
-/// something.
-pub const ADJUSTABLE_ROWS: usize = 5;
+/// "Sleep after", "Standby after" (the owner's, 2026-11-08) and "While plugged in". How many of [`screen_rows`] can be
+/// changed: the rest only say something.
+pub const ADJUSTABLE_ROWS: usize = 6;
 
 pub fn screen_rows(b: &Backlight) -> Rows {
     vec![
@@ -364,6 +364,14 @@ pub fn screen_rows(b: &Backlight) -> Rows {
         ),
         row("Sleep after", backlight::choice_text(b.sleep_min)),
         row("Standby after", backlight::choice_text(b.standby_min)),
+        row(
+            "While plugged in",
+            if b.awake_on_charger {
+                "stays awake".to_string()
+            } else {
+                "uses the timers".to_string()
+            },
+        ),
         row(
             "Screen kept on by",
             b.held_by.clone().unwrap_or_else(|| "nothing".into()),
@@ -473,7 +481,8 @@ mod tests {
         let b = Backlight::unattached(100, 50, 5, 0);
         let p = page(&d, 1.0, &[], "UTC", &n, None, Some(&b));
         let (s, rows) = p.adjustable.unwrap();
-        assert_eq!(rows, 5);
+        assert_eq!(rows, 6);
+
         let (name, power) = &p.sections[s];
         assert_eq!(*name, SCREEN_SECTION);
         assert_eq!(power[0], row("Brightness", "50 %"));
@@ -481,8 +490,16 @@ mod tests {
         assert_eq!(power[2], row("Screen off on the charger", "Never"));
         assert_eq!(power[3], row("Sleep after", "15 minutes"));
         assert_eq!(power[4], row("Standby after", "1 hour"));
-        assert_eq!(power[5], row("Screen kept on by", "nothing"));
-        assert_eq!(power[6].0, "Power button");
+        assert_eq!(power[5], row("While plugged in", "stays awake"));
+        assert_eq!(power[6], row("Screen kept on by", "nothing"));
+        assert_eq!(power[7].0, "Power button");
+        // The row says it in both directions.
+        let mut uses = Backlight::unattached(100, 50, 5, 0);
+        uses.awake_on_charger = false;
+        assert_eq!(
+            screen_rows(&uses)[5],
+            row("While plugged in", "uses the timers")
+        );
         // Without a device the page is as it was.
         let p = page(&d, 1.0, &[], "UTC", &n, None, None);
         assert_eq!(p.adjustable, None);

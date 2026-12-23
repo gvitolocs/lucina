@@ -136,6 +136,17 @@ fn read_u32(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// A setting that says yes or no, however it is written: `1`, `true`, `yes`, `on` are yes; `0`, `false`, `no`, `off` are
+/// no. Anything else, and a file that cannot be read, is not an answer: the setting keeps what it was.
+fn read_flag(path: &Path) -> Option<bool> {
+    let word = fs::read_to_string(path).ok()?;
+    match word.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub struct Backlight {
     paths: Paths,
     pub max: u32,
@@ -147,6 +158,10 @@ pub struct Backlight {
     /// `lucina_standby::settle`.
     pub sleep_min: u32,
     pub standby_min: u32,
+    /// "While plugged in": the charger keeps the machine awake and only the light goes off (Windows' AC plan, where
+    /// "Turn off the display after" has a value and the sleep has Never). Off, the two timers count on the charger as they
+    /// do on the battery. On by default: a laptop on a desk with someone on it over SSH must not sleep.
+    pub awake_on_charger: bool,
     /// Dark after idling: the next input brings `level` back.
     pub dark: bool,
     /// Who holds the screen on now, for Settings ("Video: playing video").
@@ -172,6 +187,7 @@ impl Backlight {
             charger_min: CHARGER_DEFAULT_MIN,
             sleep_min: lucina_standby::SLEEP_DEFAULT_MIN,
             standby_min: lucina_standby::STANDBY_DEFAULT_MIN,
+            awake_on_charger: true,
             dark: false,
             on_charger: false,
             held_by: None,
@@ -197,26 +213,64 @@ impl Backlight {
             self.save_all();
             return;
         }
+        self.read_saved();
+        self.settle();
+    }
+
+    /// The settings read again from /data, for what was written there while the shell ran — an agent with the file, the owner
+    /// over SSH: it comes in without a restart. Only once the first sync is done, so that a choice made before /data came up
+    /// is not read back as an older one. True when something moved.
+    pub fn pull(&mut self) -> bool {
+        if !self.synced {
+            return false;
+        }
+        let moved = self.read_saved();
+        if moved {
+            self.settle();
+        }
+        moved
+    }
+
+    /// The files of the Power page, each applied when it is there and says something; a value that only moves the light when
+    /// the screen is not dark. What is on disk is clamped and settled before it is compared, so that an out-of-range or
+    /// out-of-order file moves the values once and then reads as unchanged: a junk file does not report a change on every
+    /// status tick forever. True when anything changed.
+    fn read_saved(&mut self) -> bool {
         let dir = &self.paths.settings;
+        let mut changed = false;
         if let Some(saved) = read_u32(&dir.join("brightness")) {
-            self.level = restored_level(saved, self.max);
-            if !self.dark {
-                self.write(self.level);
+            let level = restored_level(saved, self.max);
+            if level != self.level {
+                self.level = level;
+                changed = true;
+                if !self.dark {
+                    self.write(level);
+                }
             }
         }
-        if let Some(m) = read_u32(&dir.join("screen-off-battery")) {
-            self.battery_min = m;
+        for (name, current) in [
+            ("screen-off-battery", &mut self.battery_min),
+            ("screen-off-charger", &mut self.charger_min),
+        ] {
+            if let Some(m) = read_u32(&dir.join(name)) {
+                let m = m.min(lucina_standby::MAX_MINUTES);
+                changed |= m != *current;
+                *current = m;
+            }
         }
-        if let Some(m) = read_u32(&dir.join("screen-off-charger")) {
-            self.charger_min = m;
+        let t = lucina_standby::settle(lucina_standby::Times {
+            off: 0,
+            sleep: read_u32(&dir.join("sleep-after")).unwrap_or(self.sleep_min),
+            standby: read_u32(&dir.join("standby-after")).unwrap_or(self.standby_min),
+        });
+        changed |= (t.sleep, t.standby) != (self.sleep_min, self.standby_min);
+        self.sleep_min = t.sleep;
+        self.standby_min = t.standby;
+        if let Some(on) = read_flag(&dir.join("awake-on-charger")) {
+            changed |= on != self.awake_on_charger;
+            self.awake_on_charger = on;
         }
-        if let Some(m) = read_u32(&dir.join("sleep-after")) {
-            self.sleep_min = m;
-        }
-        if let Some(m) = read_u32(&dir.join("standby-after")) {
-            self.standby_min = m;
-        }
-        self.settle();
+        changed
     }
 
     fn write(&self, level: u32) -> bool {
@@ -247,6 +301,7 @@ impl Backlight {
         self.save("screen-off-charger", self.charger_min);
         self.save("sleep-after", self.sleep_min);
         self.save("standby-after", self.standby_min);
+        self.save("awake-on-charger", u32::from(self.awake_on_charger));
     }
 
     fn changed(&mut self, name: &str, value: u32) {
@@ -299,19 +354,42 @@ impl Backlight {
         self.changed("standby-after", standby);
     }
 
-    /// The settings in bounds, as `lucina_standby::settle` keeps them.
+    /// The row "While plugged in": + picks "stays awake", - picks "uses the timers". The two timers are not moved by it,
+    /// only what `times()` counts with. A press that changes nothing writes nothing.
+    pub fn step_awake(&mut self, up: bool) {
+        if up == self.awake_on_charger {
+            return;
+        }
+        self.awake_on_charger = up;
+        let on = u32::from(self.awake_on_charger);
+        self.changed("awake-on-charger", on);
+    }
+
+    /// The settings in bounds, as `lucina_standby::settle` keeps them. Asked without the screen-off, which the adapter
+    /// decides: a machine plugged in with "stays awake" counts no sleep at all, and that must never be taken as the owner
+    /// having set the two timers to Never.
     fn settle(&mut self) {
-        let t = lucina_standby::settle(self.times());
+        let t = lucina_standby::settle(lucina_standby::Times {
+            off: 0,
+            sleep: self.sleep_min,
+            standby: self.standby_min,
+        });
         self.sleep_min = t.sleep;
         self.standby_min = t.standby;
     }
 
-    /// The three timers that count now: the screen-off for the adapter as last read, the sleep, the standby; settled.
+    /// The three timers that count now: the screen-off for the adapter as last read, the sleep, the standby; settled. On the
+    /// charger with "While plugged in: stays awake" the light still goes off and the machine does not sleep.
     pub fn times(&self) -> lucina_standby::Times {
+        let (sleep, standby) = if self.on_charger && self.awake_on_charger {
+            (0, 0)
+        } else {
+            (self.sleep_min, self.standby_min)
+        };
         lucina_standby::settle(lucina_standby::Times {
             off: self.minutes(),
-            sleep: self.sleep_min,
-            standby: self.standby_min,
+            sleep,
+            standby,
         })
     }
 
@@ -362,6 +440,7 @@ impl Backlight {
             charger_min,
             sleep_min: lucina_standby::SLEEP_DEFAULT_MIN,
             standby_min: lucina_standby::STANDBY_DEFAULT_MIN,
+            awake_on_charger: true,
             dark: false,
             on_charger: false,
             held_by: None,
@@ -619,5 +698,203 @@ mod tests {
         fs::write(&adapter, "0\n").unwrap();
         b.read_adapter();
         assert_eq!(b.minutes(), 5);
+    }
+
+    /// On the charger with the default "stays awake", only the light goes off: the machine neither sleeps nor stands by.
+    #[test]
+    fn plugged_in_only_the_screen_goes_off() {
+        let (_d, p) = fixture("plugged");
+        let adapter = p.adapter.clone();
+        fs::write(&adapter, "1\n").unwrap();
+        let mut b = Backlight::open(p).unwrap();
+        assert!(b.awake_on_charger);
+        assert_eq!(
+            b.times(),
+            lucina_standby::Times {
+                off: 10,
+                sleep: 0,
+                standby: 0
+            }
+        );
+        // "uses the timers" and the charger counts with the same minutes it always had.
+        b.step_awake(false);
+        assert_eq!(
+            b.times(),
+            lucina_standby::Times {
+                off: 10,
+                sleep: 15,
+                standby: 60
+            }
+        );
+        // The battery is never held by the plug's row.
+        fs::write(&adapter, "0\n").unwrap();
+        b.read_adapter();
+        assert_eq!(
+            b.times(),
+            lucina_standby::Times {
+                off: 5,
+                sleep: 15,
+                standby: 60
+            }
+        );
+        b.step_awake(true);
+        assert_eq!(b.times().off, 5);
+        assert_eq!(b.times().standby, 60);
+    }
+
+    /// What "stays awake" hides is only what counts, never what was set: unplugging gives the owner's minutes back.
+    #[test]
+    fn plugged_in_does_not_forget_the_saved_timers() {
+        let (_d, p) = fixture("kept");
+        let (adapter, settings) = (p.adapter.clone(), p.settings.clone());
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("sleep-after"), "30\n").unwrap();
+        fs::write(settings.join("standby-after"), "60\n").unwrap();
+        fs::write(&adapter, "1\n").unwrap();
+        fs::write(&p.data_ready, "").unwrap();
+        let mut b = Backlight::open(p).unwrap();
+        assert_eq!((b.sleep_min, b.standby_min), (30, 60));
+        assert_eq!((b.times().sleep, b.times().standby), (0, 0));
+        // Stepping a timer while plugged in settles it against the other one, not against the Never the plug chose.
+        b.step_sleep(false, true);
+        assert_eq!((b.sleep_min, b.standby_min), (60, 60));
+        assert_eq!((b.times().sleep, b.times().standby), (0, 0));
+        // Unplugged: the minutes that were set count again, and nothing on /data was ever rewritten to Never.
+        fs::write(&adapter, "0\n").unwrap();
+        b.read_adapter();
+        assert_eq!((b.times().sleep, b.times().standby), (60, 60));
+        assert_eq!(read_u32(&settings.join("sleep-after")), Some(60));
+        assert_eq!(read_u32(&settings.join("standby-after")), Some(60));
+        // The row's file is nobody's to write on its own: it appears when someone changes it, as the other settings do.
+        assert!(!settings.join("awake-on-charger").exists());
+        b.step_awake(false);
+        assert_eq!(read_flag(&settings.join("awake-on-charger")), Some(false));
+    }
+
+    /// A setting written on /data while the shell runs — by an agent, or by the owner over SSH — comes in on the next
+    /// status tick, with no restart and no second shell to lose the screen.
+    #[test]
+    fn an_agent_file_is_read_back() {
+        let (_d, p) = fixture("agent");
+        let (device, settings) = (p.device.clone(), p.settings.clone());
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(&p.data_ready, "").unwrap();
+        let mut b = Backlight::open(p).unwrap();
+        assert!(!b.pull(), "nothing was written: nothing moved");
+        fs::write(settings.join("sleep-after"), "30\n").unwrap();
+        fs::write(settings.join("standby-after"), "120\n").unwrap();
+        fs::write(settings.join("brightness"), "80\n").unwrap();
+        fs::write(settings.join("awake-on-charger"), "off\n").unwrap();
+        assert!(b.pull());
+        assert_eq!((b.sleep_min, b.standby_min), (30, 120));
+        assert!(!b.awake_on_charger);
+        assert_eq!((b.level, brightness(&device).as_str()), (80, "80"));
+        // Nothing new: the next read moves nothing and writes nothing.
+        assert!(!b.pull());
+        assert_eq!(
+            fs::read_to_string(settings.join("sleep-after")).unwrap(),
+            "30\n"
+        );
+        // A dark screen is left dark: pull changes the level the next input comes back at, not the light now.
+        b.step_awake(true);
+        b.go_dark();
+        fs::write(settings.join("brightness"), "30\n").unwrap();
+        assert!(b.pull());
+        assert_eq!(b.level, 30);
+        assert_eq!(brightness(&device), "0");
+        b.wake();
+        assert_eq!(brightness(&device), "30");
+    }
+
+    /// Junk on /data converges: the first read settles it, the next one moves nothing, so the shell does not report a
+    /// change on every status tick forever.
+    #[test]
+    fn junk_from_disk_settles_once() {
+        let (_d, p) = fixture("junk");
+        let settings = p.settings.clone();
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(&p.data_ready, "").unwrap();
+        let mut b = Backlight::open(p).unwrap();
+        fs::write(settings.join("screen-off-battery"), "500\n").unwrap();
+        fs::write(settings.join("sleep-after"), "120\n").unwrap();
+        fs::write(settings.join("standby-after"), "30\n").unwrap();
+        assert!(b.pull(), "the out-of-range and out-of-order values come in");
+        assert_eq!(b.battery_min, 300);
+        assert_eq!((b.sleep_min, b.standby_min), (120, 120));
+        // The files still hold the junk: it settles to what the shell has now, so nothing moved and nothing was rewritten.
+        assert!(!b.pull());
+        assert_eq!(read_u32(&settings.join("screen-off-battery")), Some(500));
+        assert_eq!(read_u32(&settings.join("standby-after")), Some(30));
+    }
+
+    /// Before /data is ready a choice is kept for the restore, which writes it with the rest.
+    #[test]
+    fn the_plug_row_is_saved_as_the_other_settings_are() {
+        let (_d, p) = fixture("awake-save");
+        let (settings, ready) = (p.settings.clone(), p.data_ready.clone());
+        fs::create_dir_all(&settings).unwrap();
+        let mut b = Backlight::open(p).unwrap();
+        b.step_awake(false);
+        fs::write(&ready, "").unwrap();
+        b.sync();
+        assert_eq!(
+            fs::read_to_string(settings.join("awake-on-charger")).unwrap(),
+            "0\n"
+        );
+        b.step_awake(true);
+        assert_eq!(
+            fs::read_to_string(settings.join("awake-on-charger")).unwrap(),
+            "1\n"
+        );
+        assert!(!settings.join(".awake-on-charger.tmp").exists());
+    }
+
+    /// The words a file may hold, and the ones it may not: an answer that is not an answer keeps the setting as it was.
+    #[test]
+    fn the_plug_row_reads_a_word_or_a_number() {
+        let (_d, p) = fixture("awake-words");
+        let settings = p.settings.clone();
+        fs::create_dir_all(&settings).unwrap();
+        let file = settings.join("awake-on-charger");
+        for (word, on) in [
+            ("1", true),
+            ("0\n", false),
+            ("true", true),
+            ("False", false),
+            ("YES", true),
+            ("no", false),
+            ("on ", true),
+            ("  OFF\t", false),
+        ] {
+            fs::write(&file, word).unwrap();
+            assert_eq!(read_flag(&file), Some(on), "{word:?}");
+        }
+        for junk in ["", "  ", "maybe", "2", "-1", "1 0", "never"] {
+            fs::write(&file, junk).unwrap();
+            assert_eq!(read_flag(&file), None, "{junk:?}");
+        }
+        assert_eq!(read_flag(&settings.join("not-there")), None);
+        // And such a file leaves the default alone: Juno stays awake on the charger.
+        fs::write(&file, "maybe\n").unwrap();
+        fs::write(&p.data_ready, "").unwrap();
+        let b = Backlight::open(p).unwrap();
+        assert!(b.awake_on_charger);
+    }
+
+    /// `pull` belongs to a shell that has restored its settings: before that, what is on /data is the older choice.
+    #[test]
+    fn nothing_is_pulled_before_the_restore() {
+        let (_d, p) = fixture("early-pull");
+        let settings = p.settings.clone();
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("sleep-after"), "30\n").unwrap();
+        let mut b = Backlight::open(p).unwrap();
+        assert_eq!(b.sleep_min, 15);
+        assert!(!b.pull());
+        assert_eq!(b.sleep_min, 15);
+        let ready = b.paths.data_ready.clone();
+        fs::write(&ready, "").unwrap();
+        b.sync();
+        assert_eq!(b.sleep_min, 30);
     }
 }

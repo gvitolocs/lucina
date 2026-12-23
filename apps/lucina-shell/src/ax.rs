@@ -368,6 +368,7 @@ pub fn answer(app: &mut App, req: Result<Request, String>) -> serde_json::Value 
                     if let Some((_, d)) = acts.iter().find(|(n, _)| *n == p.pending.node) {
                         run(app, *d, p.pending.act);
                     }
+                    app.note_remote_activity();
                     app.log(&format!("control: ax {action} {name}"));
                     let (snap, _) = build(app);
                     let mut v = snap.reply(std::process::id());
@@ -425,6 +426,7 @@ fn batch(app: &mut App, steps: &[lucina_ax::BatchStep], version: &str) -> serde_
     }
     let mut version = version.to_owned();
     let mut done: Vec<serde_json::Value> = Vec::new();
+    app.note_remote_activity();
     let mut out = build(app).0.reply(pid);
     for (i, st) in steps.iter().enumerate() {
         let (snap, acts) = build(app);
@@ -522,6 +524,59 @@ mod tests {
             let r = snap.plan(&tree::id_text(id), "click", None, &snap.version);
             assert_eq!(r, Err(Refused::Rule(Refusal::OwnerOnly)), "{name}");
         }
+    }
+
+    /// An act over the AccessKit socket is someone using the machine, so the idle timers count from it; reading the tree
+    /// and searching it are not, and leave the countdown alone.
+    #[test]
+    fn an_act_starts_the_idle_timers_and_reading_the_tree_does_not() {
+        let mut app = App::for_test(1024, 768, test_apps());
+        app.compose_dash();
+        let (snap, _) = build(&app);
+        let version = snap.version.clone();
+        let apps = snap.find_named(Role::Button, "Apps").expect("Apps");
+        app.last_input_us = 0;
+        let reply = answer(&mut app, act(apps, "click", &version));
+        assert_eq!(reply["ok"], serde_json::json!(true));
+        assert!(
+            app.last_input_us > 0,
+            "the act did not reset the idle timers"
+        );
+        app.last_input_us = 0;
+        answer(&mut app, Ok(Request::Tree));
+        assert_eq!(
+            app.last_input_us, 0,
+            "reading the tree is not using the machine"
+        );
+        answer(
+            &mut app,
+            Ok(Request::Find {
+                query: "Apps".into(),
+                role: None,
+                limit: None,
+            }),
+        );
+        assert_eq!(app.last_input_us, 0, "searching is not using the machine");
+        // A batch the shell runs counts with the rest of them.
+        let (snap, _) = build(&app);
+        let steps = vec![lucina_ax::BatchStep {
+            id: tree::id_text(snap.find_named(Role::Button, "Settings").expect("Settings")),
+            action: "click".into(),
+            value: None,
+        }];
+        answer(
+            &mut app,
+            Ok(Request::ActBatch {
+                steps,
+                version: snap.version.clone(),
+                source: None,
+            }),
+        );
+        assert!(
+            app.last_input_us > 0,
+            "a batch did not reset the idle timers"
+        );
+        assert_eq!(app.view, View::Settings);
     }
 
     #[test]

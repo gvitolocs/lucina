@@ -1,23 +1,102 @@
 //! One SSH connection: sunset's `Runner` driven by `poll(2)` over the socket and the sessions' programs.
 //!
 //! Authentication is public key only, for user `root`, against the keys of `authorized_keys`.
+//!
+//! A client that passes it asks the shell to hold the sleep off for as long as the connection stands
+//! ([`acquire_sleep_inhibit`]): whoever is working on the machine from another computer must not be dropped by an idle
+//! timer, and `docs/research/juno-power.md` measured what a standby saves to under 1 mA.
 
 use std::{
     collections::HashMap,
     io::{self, ErrorKind, Read, Write},
     net::TcpStream,
     os::fd::{AsFd, OwnedFd},
+    os::unix::net::UnixStream,
+    path::Path,
     time::Duration,
 };
 
 use log::{info, warn};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde_json::json;
 use sunset::{ChanData, ChanHandle, ChanNum, Event, Runner, ServEvent, SignKey};
 
 use crate::{
     keys::{AuthorizedKey, fingerprint},
     process::{self, Process, PtyRequest, ReadResult},
 };
+
+/// Where the shell listens for the machine's own control socket (`apps/lucina-shell/src/control.rs`). Root only, mode 0600,
+/// and this program is root.
+pub const SHELL_SOCKET: &str = "/run/lucina/shell.sock";
+/// What the hold is asked for, as `{"op":"holds"}` shows it.
+pub const INHIBITOR: &str = "lucina-sshd";
+/// The shell answers out of its own poll loop, at once. A machine that is busy, or has no shell at all, must never hold up
+/// or delay an SSH session: this is the most any part of the ask waits.
+const INHIBIT_IO: Duration = Duration::from_millis(200);
+/// The longest answer waited for. A hold's reply is one short line.
+const INHIBIT_REPLY: usize = 256;
+
+/// Who is on the machine, in the words the shell shows: the peer address, of which only printable ASCII is kept, and at most
+/// this many characters of it. The socket's `why` takes 300; this stays far under, so a long or strange address cannot make
+/// the ask invalid.
+fn session_reason(peer: &str) -> String {
+    let peer: String = peer
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | ':' | '-' | '_' | '@' | '[' | ']' | '/' | ' ')
+        })
+        .take(96)
+        .collect();
+    if peer.is_empty() {
+        "ssh session".to_string()
+    } else {
+        format!("ssh session from {peer}")
+    }
+}
+
+/// A sleep hold for one SSH session, from the shell over `sock_path`. The stream is the hold: while it lives the machine is
+/// kept awake, and dropping it — the connection ending, this process dying, the client's cable being pulled — releases it.
+///
+/// None when there is no hold: no shell, no socket there, a refusal, an answer that does not arrive. The kernel answers an
+/// AF_UNIX connect at once (nothing there is `ENOENT` or `ECONNREFUSED`, never a wait), and the write and the read are
+/// bounded by [`INHIBIT_IO`], so a shell that is busy or missing costs this session no more than that. It fails quietly,
+/// because SSH working without the hold is worth more than SSH waiting for one.
+pub fn acquire_sleep_inhibit(sock_path: &Path, why: &str) -> Option<UnixStream> {
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    stream.set_write_timeout(Some(INHIBIT_IO)).ok()?;
+    stream.set_read_timeout(Some(INHIBIT_IO)).ok()?;
+    let ask = json!({
+        "op": "inhibit",
+        "what": "sleep",
+        "who": INHIBITOR,
+        "why": why,
+    })
+    .to_string();
+    if stream.write_all(ask.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
+        return None;
+    }
+    answered(&mut stream).then_some(stream)
+}
+
+/// Whether the shell's one answer line came and said yes. A timeout, a closed peer or an answer that is not JSON all say no;
+/// a hold that was taken and not answered is not possible, since the shell answers and keeps the connection together.
+fn answered(stream: &mut UnixStream) -> bool {
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 64];
+    while got.len() < INHIBIT_REPLY && !got.contains(&b'\n') {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    serde_json::from_slice::<serde_json::Value>(&got)
+        .ok()
+        .is_some_and(|v| v["ok"].as_bool() == Some(true))
+}
 
 pub struct Config {
     pub host_key: SignKey,
@@ -69,6 +148,9 @@ pub fn serve(mut sock: TcpStream, cfg: &Config) -> io::Result<()> {
     // The command of a limited key this client has offered. It never goes away, in whichever order keys are offered: a client
     // that holds a full key has no reason to offer a limited one first.
     let mut forced: Option<String> = None;
+    // The sleep hold for this session, asked once a key is accepted. The connection is the hold, so it ends here with the
+    // session, whatever way the session ends.
+    let mut hold: Option<UnixStream> = None;
     let mut net_eof = false;
     let err = |e: sunset::Error| io::Error::other(format!("ssh: {e}"));
 
@@ -138,7 +220,19 @@ pub fn serve(mut sock: TcpStream, cfg: &Config) -> io::Result<()> {
                                     fingerprint(&k),
                                     comment(cfg, &k)
                                 );
-                                a.allow().map_err(err)?
+                                a.allow().map_err(err)?;
+                                // Someone is on the machine now: the sleep waits until this connection ends. Once is
+                                // enough — a client may offer several keys before it is through.
+                                if hold.is_none() {
+                                    hold = acquire_sleep_inhibit(
+                                        Path::new(SHELL_SOCKET),
+                                        &session_reason(&peer),
+                                    );
+                                    match &hold {
+                                        Some(_) => info!("{peer}: sleep held off for the session"),
+                                        None => info!("{peer}: no sleep hold from the shell"),
+                                    }
+                                }
                             }
                             _ => a.reject().map_err(err)?,
                         }
@@ -461,5 +555,152 @@ fn wait(
     match poll(&mut fds, Some(&ts)) {
         Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use std::{fs, thread};
+
+    /// A socket of this test run; `tag` is unique to the test that uses it.
+    fn socket_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("lucina-remote-{tag}-{}.sock", std::process::id()))
+    }
+
+    fn bind(tag: &str) -> (UnixListener, PathBuf) {
+        let path = socket_path(tag);
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind");
+        (listener, path)
+    }
+
+    /// One ask's line, bounded so a test cannot hang on a peer that stays quiet.
+    fn read_line(peer: &mut UnixStream) -> String {
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        let mut line = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !line.contains(&b'\n') {
+            match peer.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => line.extend_from_slice(&chunk[..n]),
+            }
+        }
+        String::from_utf8_lossy(&line).into_owned()
+    }
+
+    /// A shell that takes the ask and hands the connection back to the test, which is how `control.rs` keeps a hold.
+    fn accepting(listener: UnixListener) -> (UnixStream, String) {
+        let (mut peer, _) = listener.accept().expect("accept");
+        let asked = read_line(&mut peer);
+        peer.write_all(b"{\"ok\":true,\"id\":1}\n").expect("answer");
+        peer.set_read_timeout(Some(INHIBIT_IO))
+            .expect("read timeout");
+        (peer, asked)
+    }
+
+    /// The hold is a connection: the shell is asked in its own words, it is kept while the guard lives, and it ends with it.
+    #[test]
+    fn a_hold_is_asked_once_and_ends_with_the_connection() {
+        let (listener, path) = bind("hold");
+        let asked = thread::spawn(move || accepting(listener));
+        let guard = acquire_sleep_inhibit(&path, "ssh session from 10.0.0.5:22")
+            .expect("no hold against a shell that answers");
+        let (mut peer, line) = asked.join().unwrap();
+        let v: serde_json::Value = serde_json::from_str(line.trim_end()).expect("one JSON line");
+        assert_eq!(v["op"], "inhibit");
+        assert_eq!(v["what"], "sleep");
+        assert_eq!(v["who"], INHIBITOR);
+        assert_eq!(v["why"], "ssh session from 10.0.0.5:22");
+        assert!(line.ends_with('\n'));
+        // The hold stands: the shell's side is open and has read nothing.
+        assert!(
+            peer.read(&mut [0u8; 8]).is_err(),
+            "the shell saw its connection close while the hold was held"
+        );
+        // And the moment the guard goes the hold ends with it.
+        drop(guard);
+        let mut rest = [0u8; 8];
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            match peer.read(&mut rest) {
+                Ok(0) => break,
+                Ok(_) => panic!("the hold wrote to the shell"),
+                Err(_) if Instant::now() >= until => {
+                    panic!("dropping the guard did not close the connection")
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    /// There is no shell to ask (the socket is not there): no hold, and no wait worth naming.
+    #[test]
+    fn no_socket_means_no_hold_and_no_wait() {
+        let path = socket_path("absent");
+        let _ = fs::remove_file(&path);
+        assert!(!path.exists());
+        let at = Instant::now();
+        assert!(acquire_sleep_inhibit(&path, "ssh session").is_none());
+        assert!(
+            at.elapsed() < Duration::from_secs(1),
+            "asking a socket that is not there took {:?}",
+            at.elapsed()
+        );
+    }
+
+    /// A shell that never answers, and one that refuses, both leave the session alone: bounded by the timeout, not by the
+    /// other side.
+    #[test]
+    fn a_shell_that_does_not_hold_back_is_passed_over() {
+        // Bound and never accepted: the ask goes into the queue and no answer ever comes.
+        let (listener, path) = bind("deaf");
+        let at = Instant::now();
+        assert!(acquire_sleep_inhibit(&path, "ssh session").is_none());
+        assert!(
+            at.elapsed() < Duration::from_secs(2),
+            "a deaf shell held the ask for {:?}",
+            at.elapsed()
+        );
+        drop(listener);
+        let _ = fs::remove_file(&path);
+        // Answered, but with a refusal: `{"ok":false,...}` is not a hold.
+        let (listener, path) = bind("refused");
+        let answered = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            let asked = read_line(&mut peer);
+            assert!(asked.contains("\"inhibit\""), "{asked}");
+            let _ = peer.write_all(b"{\"ok\":false,\"error\":\"too many holds\"}\n");
+        });
+        assert!(acquire_sleep_inhibit(&path, "ssh session").is_none());
+        answered.join().unwrap();
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The words around the peer: printable ASCII only, and short whatever the address was.
+    #[test]
+    fn the_reason_names_the_peer_and_stays_short() {
+        assert_eq!(session_reason(""), "ssh session");
+        assert_eq!(
+            session_reason("[2001:db8::1]:22"),
+            "ssh session from [2001:db8::1]:22"
+        );
+        // A newline, a brace and a non-ASCII name would reach the shell's log as they are, and the first two could shape an
+        // answer; only plain characters pass, so what is sent can only ever be words.
+        assert_eq!(
+            session_reason("1.2.3.4\n{\"op\":\"x\"} værdi"),
+            "ssh session from 1.2.3.4op:x vrdi"
+        );
+        let why = session_reason(&"9".repeat(400));
+        assert!(why.chars().count() < 120, "{why}");
+        // The whole ask stays under the shell's limit for `why`.
+        let ask =
+            json!({"op": "inhibit", "what": "sleep", "who": INHIBITOR, "why": why}).to_string();
+        assert!(ask.chars().count() < 300, "{ask}");
     }
 }

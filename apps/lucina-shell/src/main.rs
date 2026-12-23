@@ -292,8 +292,9 @@ struct App {
     /// Idle standby (`lucina_standby`): the holds and the times the screen-off and the sleep count from. Its screen is not
     /// used: the shell's own `asleep` and the backlight's `dark` are the truth, put in before every decision.
     standby: lucina_standby::Standby,
-    /// Audio playback holds the sleep off (a system hold in `standby`), and when to look again whether it still plays.
-    audio_hold: Option<Instant>,
+    /// What holds the sleep off besides apps and inhibitors (playback, an SSH session), and when to look again whether it
+    /// still holds (`standby::read_system_busy`).
+    busy_hold: Option<(Instant, &'static str)>,
     /// Asleep and gone on to standby (`standby::enter`): the wake undoes it.
     in_standby: bool,
     /// Who holds the screen on now: the app's title and its reason (`lucina_app::hold`).
@@ -491,7 +492,7 @@ impl App {
             last_input_us: monotonic_us(),
             hold_ended_us: 0,
             standby: lucina_standby::start(monotonic_us()),
-            audio_hold: None,
+            busy_hold: None,
             in_standby: false,
             held_by: None,
             wake_key_at: None,
@@ -882,6 +883,8 @@ impl App {
                 1 | 2 => b.step_minutes(i == 2, up),
                 // "Sleep after" and "Standby after": a standby before the sleep moves with it (`lucina_standby::settle`).
                 3 | 4 => b.step_sleep(i == 4, up),
+                // "While plugged in": + keeps the machine awake on the charger, - lets the two timers count there too.
+                5 => b.step_awake(up),
                 _ => return,
             }
             self.refresh_screen_rows();
@@ -988,7 +991,20 @@ impl App {
         }
     }
 
-    /// When standby next has something to do (the screen off, the sleep, the standby), or audio that holds the sleep is looked
+    /// A command over the control socket or the AccessKit socket is someone using the machine, from another computer: the
+    /// idle timers count again from now, as a key on the keyboard does. Unlike a key it does not light a dark screen —
+    /// reading the screen is not what a remote command does — and it means nothing while the machine is asleep, where the
+    /// wake itself starts the timers.
+    pub(crate) fn note_remote_activity(&mut self) {
+        if self.asleep {
+            return;
+        }
+        let now_us = monotonic_us();
+        self.last_input_us = now_us;
+        self.standby = lucina_standby::input(self.standby, now_us);
+    }
+
+    /// When standby next has something to do (the screen off, the sleep, the standby), or what holds the sleep off is looked
     /// at again. None without a backlight to switch, held, or set to Never.
     fn idle_deadline(&self, now: Instant) -> Option<Instant> {
         let b = self.backlight.as_ref()?;
@@ -997,7 +1013,8 @@ impl App {
             let wait = (at - monotonic_us()).max(0) as u64;
             now + Duration::from_micros(wait) + Duration::from_millis(1)
         });
-        match (idle, self.audio_hold) {
+        let recheck = self.busy_hold.map(|(at, _)| at);
+        match (idle, recheck) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -1009,16 +1026,16 @@ impl App {
     /// from idle. The screen-off minutes are those for the adapter's state as it is now.
     fn check_idle(&mut self) {
         let now_us = monotonic_us();
-        if let Some(at) = self.audio_hold
+        if let Some((at, what)) = self.busy_hold
             && Instant::now() >= at
         {
-            if standby::read_audio_busy() {
-                self.audio_hold = Some(Instant::now() + standby::AUDIO_RECHECK);
+            if let Some(still) = standby::read_system_busy() {
+                self.busy_hold = Some((Instant::now() + standby::BUSY_RECHECK, still));
             } else {
-                self.audio_hold = None;
+                self.busy_hold = None;
                 self.standby =
                     lucina_standby::give(self.standby, lucina_standby::Kind::System, now_us);
-                self.log("sleep hold by audio playback ended");
+                self.log(&format!("sleep hold by {what} ended"));
             }
         }
         let Some(t) = self.backlight.as_ref().map(|b| b.times()) else {
@@ -1046,10 +1063,10 @@ impl App {
                 }
             }
             lucina_standby::Decision::Sleep => {
-                if standby::read_audio_busy() {
-                    self.audio_hold = Some(Instant::now() + standby::AUDIO_RECHECK);
+                if let Some(what) = standby::read_system_busy() {
+                    self.busy_hold = Some((Instant::now() + standby::BUSY_RECHECK, what));
                     self.standby = lucina_standby::take(self.standby, lucina_standby::Kind::System);
-                    self.log("sleep held off by audio playback");
+                    self.log(&format!("sleep held off by {what}"));
                     return;
                 }
                 self.log(&format!("asleep after {} min idle", t.sleep));
@@ -1059,10 +1076,10 @@ impl App {
                 }
             }
             lucina_standby::Decision::Standby => {
-                if standby::read_audio_busy() {
-                    self.audio_hold = Some(Instant::now() + standby::AUDIO_RECHECK);
+                if let Some(what) = standby::read_system_busy() {
+                    self.busy_hold = Some((Instant::now() + standby::BUSY_RECHECK, what));
                     self.standby = lucina_standby::take(self.standby, lucina_standby::Kind::System);
-                    self.log("standby held off by audio playback");
+                    self.log(&format!("standby held off by {what}"));
                     return;
                 }
                 let done = standby::enter();
@@ -1461,6 +1478,7 @@ impl App {
                 json!({"ok": true, "apps": apps, "front": front})
             }
             Request::Open { id, args, intent } => {
+                self.note_remote_activity();
                 let Some(a) = self.apps.iter().position(|m| m.id == id) else {
                     return control::refusal(&format!("there is no app {id:?}"));
                 };
@@ -1516,6 +1534,7 @@ impl App {
                 }
             }
             Request::Close => {
+                self.note_remote_activity();
                 self.pending_open = None;
                 if let Some(id) = &front {
                     self.log(&format!("control: close {id}"));
@@ -1526,6 +1545,7 @@ impl App {
                 json!({"ok": true, "closing": front})
             }
             Request::Notify { title, body } => {
+                self.note_remote_activity();
                 self.home.note = Some(control::notice_line(&title, &body));
                 self.full = true;
                 json!({"ok": true})
@@ -1549,7 +1569,9 @@ impl App {
                     "ok": true,
                     "state": format!("{:?}", s.screen).to_lowercase(),
                     "screen_held_by": self.held_by.as_ref().map(|(app, why)| format!("{app}: {why}")),
-                    "audio": self.audio_hold.is_some(),
+                    "sleep_held_by": self.busy_hold.map(|(_, what)| what),
+                    // Kept beside `sleep_held_by`: a caller that only asked whether audio is the reason still gets its boolean.
+                    "audio": self.busy_hold.is_some_and(|(_, what)| what == standby::AUDIO_BUSY),
                     "display_holds": s.display_holds,
                     "system_holds": s.system_holds,
                     "minutes": t.map(|t| json!({"screen_off": t.off, "sleep": t.sleep, "standby": t.standby})),
@@ -2881,10 +2903,19 @@ impl App {
                     self.log(&format!("status read in {} us", monotonic_us() - started));
                 }
                 if full {
-                    if let Some(b) = self.backlight.as_mut() {
-                        // A level saved on /data comes back once /data has come up.
-                        b.sync();
-                        b.read_adapter();
+                    let pulled = match self.backlight.as_mut() {
+                        Some(b) => {
+                            // A level saved on /data comes back once /data has come up.
+                            b.sync();
+                            b.read_adapter();
+                            // And what was written there since keeps coming in: an agent or the owner over SSH changes a
+                            // timer without a restart.
+                            b.pull()
+                        }
+                        None => false,
+                    };
+                    if pulled {
+                        self.log("power settings read from disk");
                     }
                     self.refresh_screen_rows();
                     battery_cache = system::battery();
@@ -3700,5 +3731,81 @@ mod view_key_tests {
             home_stop_line(press(keys::KEY_SPACE, false, false), "notes"),
             None
         );
+    }
+}
+
+/// Someone on the machine from another computer is using it: what changes the screen counts as input, what only reads it
+/// does not, and a sleeping machine is started by the wake, not by a command.
+#[cfg(test)]
+mod remote_activity_tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_command_starts_the_idle_timers_again() {
+        let mut app = App::for_test(1920, 1080, Vec::new());
+        app.standby = lucina_standby::start(0);
+        app.last_input_us = 0;
+        app.note_remote_activity();
+        assert!(
+            app.last_input_us > 0,
+            "the command left the idle clock alone"
+        );
+        assert!(app.standby.last_input_us >= app.last_input_us);
+        // Asleep: the wake starts the timers, so a command said to a dark screen means nothing.
+        app.asleep = true;
+        let at = app.last_input_us;
+        app.note_remote_activity();
+        assert_eq!(
+            app.last_input_us, at,
+            "a command moved the timers of a sleeping machine"
+        );
+    }
+
+    /// `close`, `notify` and `open` move the machine; `list`, `notices` and `holds` only look at it.
+    #[test]
+    fn the_control_socket_resets_for_what_it_changes() {
+        let mut app = App::for_test(1920, 1080, Vec::new());
+        for (request, moves) in [
+            (control::Request::Close, true),
+            (
+                control::Request::Notify {
+                    title: "Lucina".into(),
+                    body: "done".into(),
+                },
+                true,
+            ),
+            // An open of an app that is not here is refused, and the attempt is still someone working.
+            (
+                control::Request::Open {
+                    id: "notes".into(),
+                    args: vec![],
+                    intent: None,
+                },
+                true,
+            ),
+            (control::Request::List, false),
+            (control::Request::Notices, false),
+            (control::Request::Holds, false),
+        ] {
+            app.last_input_us = 0;
+            app.answer(Ok(request.clone()), Instant::now());
+            assert_eq!(app.last_input_us > 0, moves, "{request:?}");
+        }
+    }
+
+    /// The sixth row of Settings is "While plugged in", and it is that row, and only it, that changes the rule.
+    #[test]
+    fn the_settings_row_steps_the_plug_rule() {
+        let mut app = App::for_test(1920, 1080, Vec::new());
+        app.backlight = Some(backlight::Backlight::unattached(100, 50, 5, 10));
+        let awake = |app: &App| app.backlight.as_ref().unwrap().awake_on_charger;
+        assert!(awake(&app), "a fresh shell is not awake on the charger");
+        app.adjust(5, false);
+        assert!(!awake(&app), "- on the plug row did nothing");
+        app.adjust(5, true);
+        assert!(awake(&app), "+ on the plug row did nothing");
+        // A row past the adjustable ones is nobody's to change.
+        app.adjust(6, false);
+        assert!(awake(&app), "a row that is not adjustable changed the rule");
     }
 }
