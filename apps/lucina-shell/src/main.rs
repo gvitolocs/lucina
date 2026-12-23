@@ -11,8 +11,9 @@
 //! lucina-shell --text-console                  # give the screen and keyboard back to the kernel's console
 //! ```
 //!
-//! Keys: Super+1/2/3 (or Fn+F1/F2/F3: the Galaxy Book Go row gives its hot keys first, kernel patch 1169) Home, Terminal, Settings;
-//! the brightness keys anywhere; on Home the arrows and Enter; in Settings Up/Down and
+//! Keys: Fn+F1, Super+1 or Alt+Space bring you Home (Fn+F1/F2/F3 or Super+1/2/3 give Home, Terminal and Settings: the Galaxy
+//! Book Go row gives its hot keys first, kernel patch 1169), and the same Home chords end an app; the brightness keys anywhere;
+//! on Home the arrows and Enter; in Settings Up/Down and
 //! Esc, and Enter or Right into the rows that can be changed (the light and when the screen goes off), then Left/Right; in the terminal Shift+PgUp/PgDn look through the history. Everything else in the terminal
 //! goes to the shell.
 //!
@@ -63,9 +64,9 @@ use apps::{Ended, Running};
 use lucina_app::fb::Surface;
 use lucina_app::gfx::{Frame, Rect, Text};
 use lucina_app::input::{
-    EV_ABS, EV_KEY, EV_REL, EV_SYN, Inputs, Pointer, REL_X, REL_Y, SYN_DROPPED,
+    EV_ABS, EV_KEY, EV_REL, EV_SYN, Event, Inputs, Pointer, REL_X, REL_Y, SYN_DROPPED,
 };
-use lucina_app::keys::{Keyboard, Press};
+use lucina_app::keys::{Keyboard, Mods, Press};
 use lucina_app::manifest::{self, Manifest};
 use lucina_app::screen::Screen;
 use lucina_app::time::{self as tz, Zone};
@@ -224,6 +225,15 @@ struct App {
     display: Display,
     inputs: Inputs,
     kb: Keyboard,
+    /// The two Alt keys as the keyboard physically has them, (left, right). `Keyboard` forgets the
+    /// modifiers whenever the shell drops them (`release_all`: a view change, an app ending, the power key),
+    /// and the kernel sends no event for a modifier that is already down, so the shell keeps its own copy:
+    /// a Home chord's Space must not come back as plain Space while Alt is still held.
+    alt_phys: (bool, bool),
+    /// The bytes the keys have sent to the terminal's program. The tests read it: they have no pty, so the
+    /// write in the terminal's key path goes nowhere.
+    #[cfg(test)]
+    term_sent: Vec<u8>,
     pointer: Pointer,
     pointer_moved: bool,
     pointer_shown: Option<Rect>,
@@ -382,6 +392,12 @@ fn monotonic_us() -> i64 {
     ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000
 }
 
+/// The line the shell logs when a Home chord stops the app on screen: the chord's own name, so F1's line
+/// is the one it has always been. `None` when the press is no Home chord.
+fn home_stop_line(p: Press, id: &str) -> Option<String> {
+    keys::home_chord(p.code, p.mods).map(|name| format!("lucina-shell: {name}: stopping {id}"))
+}
+
 impl App {
     fn new(opts: Options, fb: Option<fb::Fb>, w: u32, h: u32, display: Display) -> App {
         start_mark("new");
@@ -435,6 +451,9 @@ impl App {
             display,
             inputs: Inputs::default(),
             kb: Keyboard::default(),
+            alt_phys: (false, false),
+            #[cfg(test)]
+            term_sent: Vec::new(),
             pointer: Pointer::new(w as i32, h as i32),
             pointer_moved: false,
             pointer_shown: None,
@@ -793,7 +812,7 @@ impl App {
                 return true;
             }
             fnkeys::Action::Settings => {
-                // Over an app the shell does not change its view: Fn+F1 (or Super+1) ends the app first.
+                // Over an app the shell does not change its view: Fn+F1, Super+1 or Alt+Space ends the app first.
                 if self.running.is_none() {
                     self.open(View::Settings);
                 }
@@ -1588,6 +1607,55 @@ impl App {
         }
     }
 
+    /// Whether either Alt key is physically down.
+    fn alt_held(&self) -> bool {
+        self.alt_phys.0 || self.alt_phys.1
+    }
+
+    /// The physical Alt state, from every real Alt key event the shell reads: a press sets its key, a
+    /// release clears it. Kept apart from `kb`, which forgets the modifiers and is told nothing about a key
+    /// that is already down.
+    fn note_alt(&mut self, code: u16, value: i32) {
+        match code {
+            keys::KEY_LEFTALT => self.alt_phys.0 = value != 0,
+            keys::KEY_RIGHTALT => self.alt_phys.1 = value != 0,
+            _ => {}
+        }
+    }
+
+    /// The press with the physical Alt in it: `mods.alt` is true when an Alt key is really down, whether or
+    /// not `kb` still remembers it. `keys::home_chord` then sees Alt+Space whenever it is the chord.
+    fn with_alt(&self, p: Press) -> Press {
+        Press {
+            mods: Mods {
+                alt: p.mods.alt || self.alt_held(),
+                ..p.mods
+            },
+            ..p
+        }
+    }
+
+    /// A key of the shell itself: fed to `kb`, then answered by `on_key`. The physical Alt goes into the
+    /// press first, so the Space of a Home chord whose Alt is still held is the chord again, not plain Space.
+    fn on_shell_key(&mut self, ev: &Event, injected: bool, now: Instant) {
+        self.note_alt(ev.code, ev.value);
+        let Some(p) = self.kb.feed(ev.code, ev.value, now) else {
+            return;
+        };
+        let p = self.with_alt(p);
+        let enter = matches!(
+            p.code,
+            keys::KEY_ENTER | keys::KEY_KPENTER | keys::KEY_SPACE
+        );
+        let guarded = self.confirm.is_some()
+            || (self.view == View::Home && self.home.sel >= self.home.tiles.len());
+        if enter && guarded && !lucina_ax::rules::input_reaches(true, injected) {
+            return;
+        }
+        self.input_waiting = Some((format!("key {}", p.code), ev.at_us));
+        self.on_key(p);
+    }
+
     fn on_key(&mut self, p: Press) {
         if self.opts.trace {
             self.log(&format!("key {}", p.code));
@@ -1609,10 +1677,15 @@ impl App {
                 };
                 return self.open(order[next]);
             }
-            (keys::KEY_F1, _) | (keys::KEY_1, true) if self.view == View::Home => {
-                return self.go_page(dash::Page::Dash);
+            // F1, Super+1 and Alt+Space all bring you Home (`keys::home_chord`), on Home to the first page.
+            _ if keys::home_chord(p.code, p.mods).is_some() => {
+                // The key that carried the chord is consumed: the software repeat must not deliver it again.
+                self.kb.end_repeat();
+                if self.view == View::Home {
+                    return self.go_page(dash::Page::Dash);
+                }
+                return self.open(View::Home);
             }
-            (keys::KEY_F1, _) | (keys::KEY_1, true) => return self.open(View::Home),
             (keys::KEY_F2, _) | (keys::KEY_2, true) => return self.open(View::Terminal),
             (keys::KEY_F3, _) | (keys::KEY_3, true) => return self.open(View::Settings),
             _ if self.function_key(p.code) => return,
@@ -1774,6 +1847,8 @@ impl App {
                         self.full = true;
                     }
                 }
+                #[cfg(test)]
+                self.term_sent.extend_from_slice(&bytes);
             }
         }
     }
@@ -1814,6 +1889,12 @@ impl App {
         let Some((action, sel)) = self.confirm else {
             return;
         };
+        // `ask` called `kb.release_all()`, and the kernel says nothing about an Alt that is already down:
+        // the press is the chord it really was, so the dialog does not take its Space as its Enter.
+        let p = self.with_alt(p);
+        // Alt+Space is a Home chord, not the dialog's Enter: it does nothing here, as F1 and Super+1 do.
+        let space_is_chord =
+            p.code == keys::KEY_SPACE && keys::home_chord(p.code, p.mods).is_some();
         match p.code {
             keys::KEY_LEFT | keys::KEY_RIGHT | keys::KEY_TAB | keys::KEY_UP | keys::KEY_DOWN => {
                 self.confirm = Some((action, 1 - sel));
@@ -1823,7 +1904,7 @@ impl App {
                 self.confirm = None;
                 self.damage.push(self.layout.dialog);
             }
-            keys::KEY_ENTER | keys::KEY_KPENTER | keys::KEY_SPACE => {
+            keys::KEY_ENTER | keys::KEY_KPENTER | keys::KEY_SPACE if !space_is_chord => {
                 self.confirm = None;
                 self.damage.push(self.layout.dialog);
                 if sel == ui::CONFIRM_DO {
@@ -2003,6 +2084,7 @@ impl App {
         let mut evs = Vec::new();
         if self.inputs.read(&mut evs) {
             self.kb.release_all();
+            self.alt_phys = (false, false);
             self.log("an input device went away");
         }
         // The lid (Linux's SW_LID, from the kernel's gpio-keys device) first: never swallowed by the idle wake below, and only
@@ -2032,6 +2114,8 @@ impl App {
             }
             self.log("woken by a key");
             self.on_power_key(at_us);
+            // The events are dropped unread, so the shell cannot say what the keyboard is doing now.
+            self.alt_phys = (false, false);
             evs.clear();
         }
         // KEY_WAKEUP only says the machine woke: no app sees it.
@@ -2044,6 +2128,8 @@ impl App {
             if let Some(b) = self.backlight.as_mut().filter(|b| b.dark) {
                 b.wake();
                 self.log("screen on by input");
+                // Dropped unread, as above: the shell cannot say what the keyboard is doing now.
+                self.alt_phys = (false, false);
                 evs.clear();
             }
         }
@@ -2066,18 +2152,32 @@ impl App {
             match ev.type_ {
                 // The kernel's buffer overflowed: releases may be lost, and a held key must not
                 // repeat forever.
-                EV_SYN if ev.code == SYN_DROPPED => self.kb.release_all(),
-                // An app has the screen: only F1 (or Super+1) and the brightness keys are ours.
+                EV_SYN if ev.code == SYN_DROPPED => {
+                    self.kb.release_all();
+                    self.alt_phys = (false, false);
+                }
+                // An app has the screen: only the Home chords (F1, Super+1, Alt+Space) and the brightness keys are ours.
                 EV_KEY if self.running.is_some() => {
+                    self.note_alt(ev.code, ev.value);
                     let Some(p) = self.kb.feed(ev.code, ev.value, now) else {
                         continue;
                     };
+                    let p = self.with_alt(p);
                     if self.function_key(p.code) {
-                    } else if (p.code == keys::KEY_F1 || (p.code == keys::KEY_1 && p.mods.meta))
-                        && let Some(r) = self.running.as_mut()
-                    {
-                        eprintln!("lucina-shell: F1: stopping {}", r.manifest.id);
+                        continue;
+                    }
+                    let Some(line) = self
+                        .running
+                        .as_ref()
+                        .and_then(|r| home_stop_line(p, &r.manifest.id))
+                    else {
+                        continue;
+                    };
+                    eprintln!("{line}");
+                    if let Some(r) = self.running.as_mut() {
                         r.stop(now);
+                        // The key that carried the chord is consumed: the repeat must not deliver it again.
+                        self.kb.end_repeat();
                     }
                 }
                 _ if self.running.is_some() => {}
@@ -2113,21 +2213,7 @@ impl App {
                         self.on_click(x, y);
                     }
                 }
-                EV_KEY => {
-                    if let Some(p) = self.kb.feed(ev.code, ev.value, now) {
-                        let enter = matches!(
-                            p.code,
-                            keys::KEY_ENTER | keys::KEY_KPENTER | keys::KEY_SPACE
-                        );
-                        let guarded = self.confirm.is_some()
-                            || (self.view == View::Home && self.home.sel >= self.home.tiles.len());
-                        if enter && guarded && !lucina_ax::rules::input_reaches(true, injected) {
-                            continue;
-                        }
-                        self.input_waiting = Some((format!("key {}", p.code), ev.at_us));
-                        self.on_key(p);
-                    }
-                }
+                EV_KEY => self.on_shell_key(&ev, injected, now),
                 EV_REL => {
                     if ev.code == input::REL_WHEEL {
                         self.on_wheel(ev.value);
@@ -2158,6 +2244,19 @@ impl App {
         if self.pointer_moved {
             self.hover();
         }
+        self.pump_repeats(now);
+        if let Some(r) = self.running.as_mut()
+            && let Some(e) = r.check(now)
+        {
+            self.app_ended(e);
+        }
+        self.update_hold();
+    }
+
+    /// The software repeats due at `now`. A key the shell has consumed is forgotten (`Keyboard::end_repeat`),
+    /// so a Home chord's Space never comes back as a repeat of itself, and the physical Alt is in every
+    /// press, as it is in every press from `on_shell_key`.
+    fn pump_repeats(&mut self, now: Instant) {
         while let Some(p) = self.kb.repeat(now) {
             // A held function key repeats only when it is a level (`fnkeys::repeats`: volume, brightness), and does so over an
             // app too, as Windows does; a toggle (mute, touchpad, display off) never repeats.
@@ -2169,15 +2268,9 @@ impl App {
                 continue;
             }
             if self.running.is_none() && !self.asleep {
-                self.on_key(p);
+                self.on_key(self.with_alt(p));
             }
         }
-        if let Some(r) = self.running.as_mut()
-            && let Some(e) = r.check(now)
-        {
-            self.app_ended(e);
-        }
-        self.update_hold();
     }
 
     fn pump_pty(&mut self) {
@@ -3216,6 +3309,18 @@ impl App {
         app.home.reflow(&app.layout);
         app
     }
+
+    /// The Terminal on the screen, with no program behind it: the bytes a key sends reach `term_sent`, and
+    /// no shell is started. `open(View::Terminal)` would start one.
+    pub(crate) fn terminal_for_test(&mut self) {
+        let (cols, rows) = (self.layout.cols, self.layout.rows);
+        self.session = Some(Session {
+            pty: None,
+            term: Terminal::new(cols, rows),
+            exited: false,
+        });
+        self.view = View::Terminal;
+    }
 }
 
 #[cfg(test)]
@@ -3305,5 +3410,295 @@ mod view_key_tests {
         let mut app = App::for_test(1920, 1080, Vec::new());
         app.on_key(press(fnkeys::KEY_CONFIG, false, false));
         assert!(app.view == View::Settings);
+    }
+
+    /// One app whose exec is not on this machine: the dash has a card for it, and starting it fails at once.
+    fn card_app() -> Manifest {
+        Manifest::parse("id = chat\ntitle = Lucina\nicon = c\nexec = /nope/chat\n").unwrap()
+    }
+
+    /// The dash's focus on a card that opens something: Right, then Down, as a key reaches it.
+    fn focus_card(app: &mut App) {
+        app.on_key(press(keys::KEY_RIGHT, false, false));
+        app.on_key(press(keys::KEY_DOWN, false, false));
+    }
+
+    /// One EV_KEY event, the way the loop hands it over.
+    fn key_event(code: u16, value: i32) -> Event {
+        Event {
+            type_: EV_KEY,
+            code,
+            value,
+            at_us: 0,
+        }
+    }
+
+    /// Alt+Space is a Home chord in the two places F1 is: on Home it stays Home and its Space is not taken
+    /// as Enter on the focused card, elsewhere it opens Home (`on_key`).
+    #[test]
+    fn alt_space_bring_you_home() {
+        let alt_space = Press {
+            code: keys::KEY_SPACE,
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        // One app, with the dash's focus on a card that opens something: a plain Space here would act on it.
+        let mut app = App::for_test(1920, 1080, vec![card_app()]);
+        app.compose_dash();
+        focus_card(&mut app);
+        assert!(app.view == View::Home);
+        app.on_key(alt_space);
+        assert!(app.view == View::Home);
+        // The chord's Space was not taken as Enter: the focused card was not activated, and no app started.
+        assert!(app.dash.page == dash::Page::Dash);
+        assert!(app.running.is_none());
+        assert!(app.ended.is_none());
+        // Held or repeated: it answers Home, so it neither leaves nor toggles away.
+        app.on_key(alt_space);
+        assert!(app.view == View::Home);
+        assert!(app.dash.page == dash::Page::Dash);
+        // In another view it opens Home; here Settings, so no terminal is started to test the chord.
+        app.view = View::Settings;
+        app.on_key(alt_space);
+        assert!(app.view == View::Home);
+        // Plain Space (no Alt) is not a Home chord and leaves the view where it was.
+        let plain_space = Press {
+            code: keys::KEY_SPACE,
+            mods: Mods::default(),
+        };
+        app.view = View::Settings;
+        app.on_key(plain_space);
+        assert!(app.view == View::Settings);
+    }
+
+    /// The Restart / Shut down dialog: the Home chords do nothing there, as they do nowhere else, while
+    /// plain Space still presses the button it is on. Alt is physically down when the dialog opens — `ask`
+    /// calls `kb.release_all()`, and the kernel says nothing about a modifier that is already down — so the
+    /// stale read of `mods.alt` must not make the chord's Space the dialog's Enter (TC-C023 finding 1).
+    #[test]
+    fn the_dialog_does_not_take_the_chord_s_space_as_its_enter() {
+        let mut app = App::for_test(1920, 1080, vec![card_app()]);
+        let now = Instant::now();
+        // Alt down, then the dialog: the keyboard forgets it, the Alt key is still down.
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 1), false, now);
+        app.ask(ui::Power::Restart);
+        assert!(!app.kb.mods().alt);
+        // Right moves the selection onto the button that would do it.
+        app.on_shell_key(&key_event(keys::KEY_RIGHT, 1), false, now);
+        assert_eq!(app.confirm, Some((ui::Power::Restart, ui::CONFIRM_DO)));
+        // Space, Alt still held: the press arrives with no Alt, it is the chord, so nothing is confirmed
+        // and the machine does not go anywhere.
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert_eq!(app.confirm, Some((ui::Power::Restart, ui::CONFIRM_DO)));
+        // F1 and Super+1 do nothing here either.
+        app.on_shell_key(&key_event(keys::KEY_F1, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_LEFTMETA, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_1, 1), false, now);
+        assert_eq!(app.confirm, Some((ui::Power::Restart, ui::CONFIRM_DO)));
+        // Alt up, and plain Space on the Cancel button cancels, as it always did.
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 0), false, now);
+        app.on_shell_key(&key_event(keys::KEY_LEFTMETA, 0), false, now);
+        app.on_shell_key(&key_event(keys::KEY_LEFT, 1), false, now);
+        assert_eq!(app.confirm, Some((ui::Power::Restart, ui::CONFIRM_CANCEL)));
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert!(app.confirm.is_none());
+        // Ctrl+Alt+Space and Super+Space are not the chord, so they press the button as they did before
+        // this change: on Cancel that cancels, and the dialog is gone.
+        app.ask(ui::Power::Restart);
+        app.on_shell_key(&key_event(keys::KEY_LEFTCTRL, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert!(app.confirm.is_none());
+        app.ask(ui::Power::Restart);
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 0), false, now);
+        app.on_shell_key(&key_event(keys::KEY_LEFTCTRL, 0), false, now);
+        app.on_shell_key(&key_event(keys::KEY_LEFTMETA, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert!(app.confirm.is_none());
+    }
+
+    /// Alt is still physically down when the shell forgets the modifier state, so the Space that follows a
+    /// Home chord must not be read as plain Space and activate the focused card — at any time, not only for
+    /// a moment (TC-C023 finding 2).
+    #[test]
+    fn alt_still_held_after_the_chord_does_not_activate_a_card() {
+        let mut app = App::for_test(1920, 1080, vec![card_app()]);
+        app.compose_dash();
+        focus_card(&mut app);
+        app.view = View::Terminal;
+        let now = Instant::now();
+        // Alt+Space goes Home from the Terminal. `open()` drops the modifier state, and the kernel sends no
+        // event for a modifier already down, so Alt is still held while the shell believes it is up.
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert!(app.view == View::Home);
+        // The next Space tap arrives with no Alt in the keyboard, and it is still the chord: the card is not
+        // activated and no app starts, however long after.
+        let tap = key_event(keys::KEY_SPACE, 1);
+        app.on_shell_key(&tap, false, now + Duration::from_secs(30));
+        assert!(app.dash.page == dash::Page::Dash);
+        assert!(app.running.is_none());
+        assert!(app.ended.is_none());
+        // An Alt release ends it: the same tap now activates the card.
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 0), false, now);
+        app.on_shell_key(&tap, false, now);
+        assert!(app.dash.page == dash::Page::Apps);
+    }
+
+    /// A Home chord stopped the app on screen: the shell takes the screen back and the keyboard forgets the
+    /// modifiers (`app_ended` calls `release_all`), while the Alt is still physically down. The Space that
+    /// follows is the chord again, so no card activates (TC-C023 finding 2).
+    #[test]
+    fn after_the_chord_stopped_an_app_the_leftover_space_is_the_chord_again() {
+        let mut app = App::for_test(1920, 1080, vec![card_app()]);
+        app.compose_dash();
+        focus_card(&mut app);
+        let now = Instant::now();
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        // The decision the shell took over the app, on the press it acted on: no chord on its own, and the
+        // chord with the Alt the shell kept, so the app was stopped.
+        let stale = Press {
+            code: keys::KEY_SPACE,
+            mods: Mods::default(),
+        };
+        assert_eq!(home_stop_line(stale, "notes"), None);
+        assert_eq!(
+            home_stop_line(app.with_alt(stale), "notes"),
+            Some("lucina-shell: Alt+Space: stopping notes".to_string())
+        );
+        // The app is gone: the screen is the shell's again and the keyboard has forgotten the modifiers.
+        app.kb.release_all();
+        assert!(!app.kb.mods().alt);
+        // A Space tap at any later time is the chord again, not Enter: no card activates, no app starts.
+        let tap = key_event(keys::KEY_SPACE, 1);
+        app.on_shell_key(&tap, false, now + Duration::from_secs(30));
+        assert!(app.dash.page == dash::Page::Dash);
+        assert!(app.running.is_none());
+        assert!(app.ended.is_none());
+        // An Alt release ends it: the same tap now activates the card.
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 0), false, now);
+        app.on_shell_key(&tap, false, now);
+        assert!(app.dash.page == dash::Page::Apps);
+    }
+
+    /// The software repeat path takes the physical Alt too: a Space held through a Home chord repeats as the
+    /// chord, not as Enter on the focused card, while the Alt is still down (TC-C023 finding 2b).
+    #[test]
+    fn a_repeated_space_while_alt_is_down_is_the_chord() {
+        let mut app = App::for_test(1920, 1080, vec![card_app()]);
+        app.compose_dash();
+        focus_card(&mut app);
+        app.terminal_for_test();
+        let now = Instant::now();
+        // Alt down, the chord, and Home: `open` has forgotten the keyboard, and the Alt is still down.
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert!(app.view == View::Home);
+        // The Space is tapped again and held, so the keyboard would repeat it.
+        app.on_shell_key(
+            &key_event(keys::KEY_SPACE, 1),
+            false,
+            now + Duration::from_millis(100),
+        );
+        // The repeats that come: each is the chord, so no card activates.
+        for step in 1..15 {
+            app.pump_repeats(now + Duration::from_millis(500 + 33 * step));
+        }
+        assert!(app.dash.page == dash::Page::Dash);
+        assert!(app.running.is_none());
+        assert!(app.ended.is_none());
+        // The same Alt, still down, on a key that is no chord: the repeat keeps the Alt, so in the terminal a
+        // repeated letter still carries its ESC. Without it in the repeat path these are plain 'a's.
+        app.terminal_for_test();
+        app.term_sent.clear();
+        app.on_shell_key(&key_event(30, 1), false, now);
+        app.pump_repeats(now + Duration::from_millis(500));
+        app.pump_repeats(now + Duration::from_millis(600));
+        assert_eq!(app.term_sent, b"\x1ba\x1ba\x1ba");
+    }
+
+    /// On Home the chord has nowhere to go but the first page, so `open` never runs and the keyboard is not
+    /// forgotten: `Keyboard::end_repeat` is the only thing that drops the held Space (TC-C023 finding 2b).
+    #[test]
+    fn the_chord_on_home_leaves_nothing_to_repeat() {
+        let mut app = App::for_test(1920, 1080, vec![card_app()]);
+        app.compose_dash();
+        focus_card(&mut app);
+        let now = Instant::now();
+        assert!(app.view == View::Home);
+        app.on_shell_key(&key_event(keys::KEY_LEFTALT, 1), false, now);
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert!(app.kb.next_repeat().is_none());
+        // And no repeat comes back later: the page stays the first one, no card activates, no app starts.
+        for step in 1..15 {
+            app.pump_repeats(now + Duration::from_millis(500 + 33 * step));
+        }
+        assert!(app.dash.page == dash::Page::Dash);
+        assert!(app.running.is_none());
+        assert!(app.ended.is_none());
+    }
+
+    /// F1 brings you Home and deafens nothing: the Space that follows is delivered, on Home to the focused
+    /// card and in the terminal to its program (TC-C023 finding 3).
+    #[test]
+    fn f1_then_a_space_is_delivered() {
+        let mut app = App::for_test(1920, 1080, vec![card_app()]);
+        app.compose_dash();
+        focus_card(&mut app);
+        let now = Instant::now();
+        // Home: F1 stays on the first page, and the Space that follows is the focused card's Enter.
+        app.on_shell_key(&key_event(keys::KEY_F1, 1), false, now);
+        assert!(app.view == View::Home);
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert!(app.dash.page == dash::Page::Apps);
+        // The terminal: F1 went Home from there and the view is back, and a Space is a character again.
+        app.terminal_for_test();
+        app.on_shell_key(&key_event(keys::KEY_F1, 1), false, now);
+        assert!(app.view == View::Home);
+        app.terminal_for_test();
+        app.on_shell_key(&key_event(keys::KEY_SPACE, 1), false, now);
+        assert_eq!(app.term_sent, b" ");
+    }
+
+    /// The line the shell logs when a Home chord stops the app on screen: the chord's own name, so F1's line
+    /// is the one it has always been (TC-C023 finding 6).
+    #[test]
+    fn the_stop_line_names_the_chord() {
+        let alt_space = Press {
+            code: keys::KEY_SPACE,
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(
+            home_stop_line(alt_space, "notes"),
+            Some("lucina-shell: Alt+Space: stopping notes".to_string())
+        );
+        assert_eq!(
+            home_stop_line(press(keys::KEY_F1, false, false), "notes"),
+            Some("lucina-shell: F1: stopping notes".to_string())
+        );
+        assert_eq!(
+            home_stop_line(
+                Press {
+                    code: keys::KEY_1,
+                    mods: Mods {
+                        meta: true,
+                        ..Mods::default()
+                    },
+                },
+                "notes"
+            ),
+            Some("lucina-shell: Super+1: stopping notes".to_string())
+        );
+        // No chord, no line.
+        assert_eq!(
+            home_stop_line(press(keys::KEY_SPACE, false, false), "notes"),
+            None
+        );
     }
 }

@@ -1353,7 +1353,10 @@ pub fn draw_window(fr: &mut Frame, t: &mut Text, l: &Layout, note: Option<&str>)
         sub_ink,
         &format!("·  {sub}"),
     );
-    let hint = format!("{}×{}   Shift+PgUp history   Super+1 Home", l.cols, l.rows);
+    let hint = format!(
+        "{}×{}   Shift+PgUp history   Super+1/Alt+Space Home",
+        l.cols, l.rows
+    );
     let hw = t.measure(hf, hp, &hint);
     t.draw(fr, w.right() - pad - hw, base, hf, hp, hink, &hint);
     w
