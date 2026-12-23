@@ -603,4 +603,35 @@ mod tests {
         assert!(!p.expired(110_000));
         assert!(p.expired(110_001));
     }
+
+    /// The whole order `device/suspend.rs` calls the promise in, on one machine clock: the petter writes on its 20 s
+    /// cadence, the entry is published and holds at 900.5 s, the machine sleeps five minutes, the way back claims at
+    /// 1200.5 s and the program has a full timeout from there. Boot 6 of TC-R102 is the same clock without the hold:
+    /// the kernel crashed the system at 944.99 s for a silence the freezer caused.
+    #[test]
+    fn a_sleep_and_its_wake_in_order() {
+        let mut p = UserPromise::new();
+        p.open(0).unwrap();
+        for at in [824_990, 844_990, 864_990, 884_990] {
+            p.write(b".", at);
+            assert!(
+                !p.expired(at + 60_000),
+                "a pet at {at} covers the deadline at {at} + 60 s"
+            );
+            assert!(p.expired(at + 60_001), "and no further");
+        }
+        p.hold();
+        assert!(!p.expired(944_990), "the crash that boot 6 took");
+        assert!(
+            !p.expired(1_200_500),
+            "a sleep of any length is no failure (S9)"
+        );
+        p.release(1_200_500);
+        assert!(!p.is_held(), "the claim is the framework letting go");
+        assert!(!p.expired(1_260_500), "a full timeout from the claim (S5)");
+        assert!(
+            p.expired(1_260_501),
+            "and a program silent after its wake is a broken promise again"
+        );
+    }
 }
